@@ -196,3 +196,65 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn size_ranks_private_data_above_larger_clones_and_reports_unknown() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    let t = EphemeralDir::new("reclaimable");
+    let root = t.0.canonicalize().unwrap();
+    let source = root.join("source");
+    let rows = root.join("rows");
+    let large = rows.join("large");
+    let small = rows.join("small");
+    fs::create_dir_all(&large).unwrap();
+    fs::create_dir_all(&small).unwrap();
+    write_synced(&source, 4 << 20);
+    write_synced(&small.join("file"), 2 << 20);
+    let src = CString::new(source.as_os_str().as_bytes()).unwrap();
+    let dst = CString::new(large.join("clone").as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::clonefile(src.as_ptr(), dst.as_ptr(), 0) }, 0);
+
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_diskledger"))
+            .env("DISKLEDGER_HOME", &root).current_dir(&root)
+            .arg("size").args(args).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json = |args: &[&str]| serde_json::from_str::<serde_json::Value>(&run(args)).unwrap();
+    let sizes = json(&["-c", "--reclaimable", "--json", "rows"]);
+    assert_eq!(sizes["source"], "live");
+    assert_eq!(sizes["entries"][0]["bytes"], 4 << 20);
+    assert_eq!(sizes["entries"][0]["estimated_reclaimable_bytes"], 0);
+    let best = json(&["-c", "--sort", "reclaimable", "--limit=1", "--json", "rows"]);
+    assert_eq!(best["entries"][0]["path"], small.to_str().unwrap());
+    assert_eq!(best["entries"][0]["estimated_reclaimable_bytes"], 2 << 20);
+    assert_eq!(best["omitted_bytes"], 4 << 20);
+    let direct = json(&["--sort=reclaimable", "--reclaimable", "--json", "rows/large", "rows/small"]);
+    assert_eq!(direct[0]["path"], "rows/small");
+    assert_eq!(direct[1]["reclaimable_status"], "estimated");
+    assert_eq!(run(&["-k", "rows/small"]), "2048\trows/small\n");
+    let text = run(&["-c", "--sort=reclaimable", "rows"]);
+    assert!(text.find("/small").unwrap() < text.find("/large").unwrap());
+    assert!(text.contains("EST. RECLAIMABLE"));
+
+    let excluded = small.join("monitored");
+    fs::create_dir(&excluded).unwrap();
+    write_synced(&excluded.join("other"), 1 << 20);
+    fs::write(root.join("config"), format!("root {}\n", excluded.display())).unwrap();
+    let unmon = json(&["-c", "-u", "--sort=reclaimable", "--json", "rows"]);
+    assert_eq!(unmon["entries"][0]["estimated_reclaimable_bytes"], 2 << 20);
+    if unsafe { libc::geteuid() } != 0 {
+        fs::set_permissions(&excluded, fs::Permissions::from_mode(0)).unwrap();
+        let ranked = json(&["-c", "--sort=reclaimable", "--json", "rows"]);
+        let text = run(&["--reclaimable", "rows/small"]);
+        fs::set_permissions(&excluded, fs::Permissions::from_mode(0o700)).unwrap();
+        let last = &ranked["entries"][1];
+        assert_eq!(last["reclaimable_status"], "unknown");
+        assert_eq!(last.get("estimated_reclaimable_bytes"), Some(&serde_json::Value::Null));
+        assert!(text.contains("unknown"));
+    }
+}

@@ -42,6 +42,8 @@ pub struct DirListing {
 
 pub trait System: Send + Sync {
     fn query(&self, path: &Path) -> io::Result<DirStat>;
+    /// Explicit live estimate only. An incomplete walk must return an error.
+    fn estimate(&self, path: &Path, excluded: &[PathBuf]) -> io::Result<u64>;
     fn flag(&self, path: &Path) -> io::Result<()>;
     fn volume_space(&self, path: &Path) -> io::Result<(u64, u64)>;
     fn volume_info(&self, path: &Path) -> io::Result<VolumeInfo> {
@@ -72,6 +74,10 @@ pub struct RealSystem;
 impl System for RealSystem {
     fn query(&self, path: &Path) -> io::Result<DirStat> {
         kstat::query(path)
+    }
+
+    fn estimate(&self, path: &Path, excluded: &[PathBuf]) -> io::Result<u64> {
+        crate::reclaim::estimate(path, excluded)
     }
 
     fn flag(&self, path: &Path) -> io::Result<()> {

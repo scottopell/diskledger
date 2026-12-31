@@ -39,7 +39,7 @@ diskledger diff                # what changed since the last checkin
 | `diff [--since X]` | Changes since a checkpoint, an age (`2h`, `3d`) or a timestamp | Snapshot only |
 | `checkin` | Baseline for the next plain `diff` | Snapshot only |
 | `checkpoint <name>` | Named baseline | Snapshot only |
-| `size <path>...` | Size of any path right now; `-c` sorts immediate children, `-u` focuses on unmonitored space, `-k` matches `du -sk` | No |
+| `size [--reclaimable] <path>...` | Live size with optional estimated savings; `-c` sorts immediate children, `-u` focuses on unmonitored space, `-k` matches `du -sk` | No |
 | `top [dir]` | Largest directories | Snapshot only |
 | `candidates [dir]` | Build/dep/cache matches under a directory or across all roots, with category, git origin and estimated age (`--kind`, `--older-than`, `--sort`) | Snapshot only |
 | `status` | Free space (including APFS purgeable, sibling container volumes, local snapshots), roots, snapshots, checkpoints | No |
@@ -85,6 +85,34 @@ when the split is available. These are differences, not proof that files
 outside the roots grew. Sharing and the timing of measurements also matter.
 The breakdown is omitted across volumes. Purgeable space and local snapshots
 are context, not additional savings.
+
+## Compare estimated savings
+
+```bash
+diskledger size --reclaimable project-a project-b
+diskledger size -c --reclaimable --limit 5 ~/dev      # estimate the five largest
+diskledger size -c --sort reclaimable --limit 5 ~/dev # find the five highest estimates
+```
+
+`--reclaimable` adds an **estimated reclaimable** column. Each row answers a
+separate question: how much storage might removing just this path release?
+A smaller folder can rank first if the larger one mostly shares its storage.
+
+The estimate walks file metadata, even in a flagged directory. With `-c`,
+`--min` filters by ordinary size and `-u` excludes monitored subtrees.
+By default only displayed rows get estimates. `--sort reclaimable` enables
+estimates and measures **every eligible row before `--limit`**. Neither option
+works with `-k`. Normal size queries and background scans do no extra walks.
+
+DiskLedger asks APFS for file data not shared with clones or snapshots. It
+counts a hard-linked file once if all its names are in the row, otherwise
+not at all. It skips symlinks and doesn't cross volumes. Sharing within a
+folder can make the estimate too low. Open files or concurrent writes can
+make the immediate increase in free space smaller. Don't add rows together.
+
+An incomplete estimate appears as `unknown` and sorts behind a measured zero.
+With `--json`, `estimated_reclaimable_bytes` is a number or `null`, and
+`reclaimable_status` is `estimated` or `unknown`.
 
 ## How flagging works
 

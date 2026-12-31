@@ -1,5 +1,5 @@
 use crate::kstat;
-use crate::report::{self, CandidateKind, CandidateSort, CandidatesOpts};
+use crate::report::{self, CandidateKind, CandidateSort, CandidatesOpts, EstimateMode};
 use crate::scan::{self, ScanOpts, ScanReport};
 use crate::store::{self, Config, Snapshot, Store};
 use crate::sys::{RealSystem, System};
@@ -25,13 +25,16 @@ USAGE
                                     'checkin' checkpoint, else the previous snapshot.
   diskledger checkin                Mark now as the baseline for the next plain 'diff'
   diskledger checkpoint <name>      Save a named baseline
-  diskledger size [-c] [-u] <path>...
+  diskledger size [-c] [-u] [--reclaimable] <path>...
                                     Size of any path right now, like 'du -s'. Instant for
                                     flagged directories; otherwise the kernel walks it.
                                     -c, --children lists immediate children sorted largest-first
                                     (including dotfiles) and marks monitored roots.
                                     -u, --unmonitored (with -c) skips monitored folders and
                                     subtracts monitored subtrees from partial parents.
+                                    --reclaimable walks files to estimate space freed per row.
+                                    --sort reclaimable enables estimates and measures every
+                                    eligible row before --limit. Unknown estimates sort last.
                                     -k prints 'KiB<TAB>path', the same as 'du -sk'.
   diskledger top [dir]              Largest directories in the latest snapshot
   diskledger candidates [dir]       Build, dependency and cache matches under dir or all roots.
@@ -90,6 +93,7 @@ pub enum Command {
     Checkpoint { name: String, policy: ScanPolicy },
     Size {
         paths: Vec<String>,
+        estimate: EstimateMode,
         children: bool,
         unmonitored: bool,
         min: u64,
@@ -334,7 +338,8 @@ pub fn parse_args(raw: &[String]) -> Res<Command> {
             Ok(Command::Checkpoint { name, policy })
         }
         "size" => {
-            let t = tokenize(rest, &["--min", "--limit"])?;
+            let t = tokenize(rest, &["--min", "--limit", "--sort"])?;
+            let mut estimate = EstimateMode::Off;
             if t.help {
                 return Ok(Command::Help);
             }
@@ -343,6 +348,16 @@ pub fn parse_args(raw: &[String]) -> Res<Command> {
             let mut limit: Option<usize> = None;
             for (k, v) in t.opts {
                 match k.as_str() {
+                    "--reclaimable" => {
+                        require_no_val(&k, v)?;
+                        if estimate == EstimateMode::Off { estimate = EstimateMode::Show; }
+                    }
+                    "--sort" => {
+                        if require_val(&k, v)? != "reclaimable" {
+                            return Err("size supports --sort reclaimable".into());
+                        }
+                        estimate = EstimateMode::Rank;
+                    }
                     "-k" | "--kb" => {
                         require_no_val(&k, v)?;
                         kb = true;
@@ -364,6 +379,9 @@ pub fn parse_args(raw: &[String]) -> Res<Command> {
                     _ => return Err(format!("unknown option '{k}' for 'size'")),
                 }
             }
+            if kb && estimate != EstimateMode::Off {
+                return Err("-k cannot be combined with reclaimable estimates".into());
+            }
             if !children && (unmonitored || min.is_some() || limit.is_some()) {
                 return Err("--unmonitored, --min, and --limit require --children (-c)".into());
             }
@@ -374,6 +392,7 @@ pub fn parse_args(raw: &[String]) -> Res<Command> {
                 return Err("usage: diskledger size -c [-u] [--min SIZE] [--limit N] <dir>".into());
             }
             Ok(Command::Size {
+                estimate,
                 paths: t.pos,
                 children,
                 unmonitored,
@@ -607,7 +626,7 @@ pub fn run(raw: &[String]) -> Res<()> {
             println!("diskledger {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        Command::Size { paths, children, unmonitored, min, limit, kb, json } => {
+        Command::Size { paths, children, unmonitored, min, limit, estimate, kb, json } => {
             if children {
                 let roots = Store::open()
                     .ok()
@@ -621,6 +640,7 @@ pub fn run(raw: &[String]) -> Res<()> {
                     .unwrap_or_default();
                 let dir = store::canonical(&PathBuf::from(&paths[0]))?;
                 let opts = report::SizeChildrenOpts {
+                    estimate,
                     min_bytes: min,
                     limit,
                     unmonitored_only: unmonitored,
@@ -639,7 +659,7 @@ pub fn run(raw: &[String]) -> Res<()> {
                 }
                 return Ok(());
             }
-            return cmd_size(&paths, kb, json);
+            return cmd_size(&paths, estimate, kb, json);
         }
         _ => {}
     }
@@ -1096,43 +1116,55 @@ fn cmd_doctor(store: &Store, json: bool) -> Res<()> {
 }
 
 /// Size of arbitrary paths, straight from the kernel. Needs no config and no snapshot.
-fn cmd_size(paths: &[String], kb: bool, json: bool) -> Res<()> {
+fn cmd_size(paths: &[String], estimate: EstimateMode, kb: bool, json: bool) -> Res<()> {
     let mut items = Vec::new();
     let mut failed = false;
     let measured_at = now();
     if !json && !kb {
         println!("Live sizes as of {}", fmt_ts(measured_at));
-        println!("{:>9} {:>9}  PATH   (* = instant kernel record)", "SIZE", "ENTRIES");
+        println!("{:>9}{} {:>9}  PATH   (* = instant size record)", "SIZE", estimate.heading(), "ENTRIES");
     }
+    let mut rows = Vec::new();
     for p in paths {
-        let path = PathBuf::from(p);
+        let path = std::path::Path::new(p).components().as_path();
         let start = std::time::Instant::now();
-        let res: Result<(u64, u64, bool), String> = match std::fs::symlink_metadata(&path) {
+        let res: Result<(u64, u64, bool), String> = match std::fs::symlink_metadata(path) {
             Err(e) => Err(e.to_string()),
-            Ok(m) if m.is_dir() => kstat::query(&path).map(|s| (s.bytes, s.entries, s.has_record)).map_err(|e| e.to_string()),
+            Ok(m) if m.is_dir() => kstat::query(path).map(|s| (s.bytes, s.entries, s.has_record)).map_err(|e| e.to_string()),
             Ok(m) => {
                 use std::os::unix::fs::MetadataExt;
                 Ok((m.blocks() * 512, 0, false))
             }
         };
+        let reclaimable = if estimate != EstimateMode::Off && res.is_ok() {
+            RealSystem.estimate(path, &[]).map_err(|e| {
+                eprintln!("diskledger: {p}: reclaimable estimate unavailable: {e}");
+            }).ok()
+        } else { None };
         let ms = start.elapsed().as_secs_f64() * 1000.0;
+        rows.push((p, res, reclaimable, ms));
+    }
+    if estimate == EstimateMode::Rank {
+        rows.sort_by_key(|(p, _, bytes, _)| (std::cmp::Reverse(*bytes), *p));
+    }
+    for (p, res, reclaimable, ms) in rows {
         match res {
             Ok((bytes, entries, instant)) => {
                 if json {
                     items.push(format!(
-                        "{{\"source\":\"live\",\"measured_at\":{measured_at},\"path\":{},\"bytes\":{},\"entries\":{},\"instant\":{},\"ms\":{:.1}}}",
-                        json_str(p), bytes, entries, instant, ms
+                        "{{\"source\":\"live\",\"measured_at\":{measured_at},\"path\":{},\"bytes\":{},\"entries\":{},\"instant\":{},\"ms\":{:.1}{}}}",
+                        json_str(p), bytes, entries, instant, ms, estimate.json_fields(reclaimable)
                     ));
                 } else if kb {
                     println!("{}\t{}", bytes.div_ceil(1024), p);
                 } else {
-                    println!("{:>9} {:>9}  {}{}", human(bytes), entries, p, if instant { " *" } else { "" });
+                    println!("{:>9}{} {:>9}  {}{}", human(bytes), estimate.column(reclaimable), entries, p, if instant { " *" } else { "" });
                 }
             }
             Err(e) => {
                 failed = true;
                 if json {
-                    items.push(format!("{{\"path\":{},\"error\":{}}}", json_str(p), json_str(&e)));
+                    items.push(format!("{{\"path\":{},\"error\":{}{}}}", json_str(p), json_str(&e), estimate.json_fields(None)));
                 } else {
                     eprintln!("diskledger: {p}: {e}");
                 }
@@ -1141,6 +1173,8 @@ fn cmd_size(paths: &[String], kb: bool, json: bool) -> Res<()> {
     }
     if json {
         println!("[{}]", items.join(","));
+    } else if estimate != EstimateMode::Off {
+        println!("{}", report::ESTIMATE_NOTE);
     }
     if failed {
         Err("some paths could not be measured".into())

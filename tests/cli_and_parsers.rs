@@ -168,6 +168,7 @@ fn command_and_argv() -> impl Strategy<Value = (Command, Vec<String>)> {
                 argv.extend(paths.clone());
                 (
                     Command::Size {
+                        estimate: Default::default(),
                         paths,
                         children: false,
                         unmonitored: false,
@@ -214,6 +215,7 @@ fn command_and_argv() -> impl Strategy<Value = (Command, Vec<String>)> {
                 argv.push(path.clone());
                 (
                     Command::Size {
+                        estimate: Default::default(),
                         paths: vec![path],
                         children: true,
                         unmonitored: unmon,
@@ -725,4 +727,12 @@ fn ranked_commands_use_stored_paths_without_accessing_them() {
     assert_eq!(status["latest_ts"], 101);
     assert!(status["measured_at"].as_u64().unwrap() > 101);
     assert_eq!(store.list(), [100, 101]);
+}
+
+#[test]
+fn reject_incompatible_or_misspelled_estimate_options() {
+    for options in ["-k --reclaimable", "--sort=reclaimable --kb", "--reclaimable=false", "--sort=age"] {
+        let args: Vec<_> = format!("size {options} /example").split_whitespace().map(str::to_owned).collect();
+        assert!(parse_args(&args).is_err(), "{options}");
+    }
 }

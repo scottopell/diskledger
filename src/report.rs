@@ -1115,8 +1115,37 @@ impl MonitoredState {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EstimateMode {
+    #[default]
+    Off,
+    Show,
+    Rank,
+}
+
+pub const ESTIMATE_NOTE: &str = "Estimates may undercount shared storage. Actual space freed can vary.";
+
+impl EstimateMode {
+    pub fn json_fields(self, bytes: Option<u64>) -> String {
+        if self == Self::Off { return String::new(); }
+        let status = if bytes.is_some() { "estimated" } else { "unknown" };
+        let value = bytes.map_or_else(|| "null".to_string(), |b| b.to_string());
+        format!(",\"estimated_reclaimable_bytes\":{value},\"reclaimable_status\":\"{status}\"")
+    }
+
+    pub fn column(self, bytes: Option<u64>) -> String {
+        if self == Self::Off { return String::new(); }
+        format!(" {:>17}", bytes.map_or_else(|| "unknown".into(), human))
+    }
+
+    pub fn heading(self) -> &'static str {
+        if self == Self::Off { "" } else { "  EST. RECLAIMABLE" }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct SizeChildrenOpts {
+    pub estimate: EstimateMode,
     pub min_bytes: u64,
     pub limit: Option<usize>,
     pub unmonitored_only: bool,
@@ -1124,6 +1153,7 @@ pub struct SizeChildrenOpts {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildSizeRow {
+    pub estimated_reclaimable_bytes: Option<u64>,
     pub path: String,
     pub bytes: u64,
     pub unmonitored_bytes: u64,
@@ -1141,6 +1171,7 @@ impl ChildSizeRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SizeChildrenReport {
+    pub estimate: EstimateMode,
     pub measured_at: u64,
     pub dir: String,
     pub unmonitored_only: bool,
@@ -1244,6 +1275,7 @@ pub fn compute_size_children(
                             }
                         };
                         results.lock().unwrap().push(ChildSizeRow {
+                            estimated_reclaimable_bytes: None,
                             path: item.key.clone(),
                             bytes: st.bytes,
                             unmonitored_bytes: unmon,
@@ -1260,6 +1292,7 @@ pub fn compute_size_children(
             } else {
                 let unmon = if item.monitored == MonitoredState::Covered { 0 } else { item.file_bytes };
                 results.lock().unwrap().push(ChildSizeRow {
+                    estimated_reclaimable_bytes: None,
                     path: item.key.clone(),
                     bytes: item.file_bytes,
                     unmonitored_bytes: unmon,
@@ -1298,22 +1331,34 @@ pub fn compute_size_children(
         .map(|r| r.shown_bytes(opts.unmonitored_only))
         .sum();
 
-    let mut kept = Vec::new();
-    let mut omitted_count = 0usize;
-    let mut omitted_bytes = 0u64;
-    for r in rows {
-        let b = r.shown_bytes(opts.unmonitored_only);
-        let below_min = b < opts.min_bytes;
-        let over_limit = opts.limit.map_or(false, |lim| kept.len() >= lim);
-        if below_min || over_limit {
-            omitted_count += 1;
-            omitted_bytes = omitted_bytes.saturating_add(b);
-        } else {
-            kept.push(r);
+    let count = rows.len();
+    rows.retain(|r| r.shown_bytes(opts.unmonitored_only) >= opts.min_bytes);
+    let limit = opts.limit.filter(|&n| n > 0).unwrap_or(rows.len());
+    // Only ranking by the estimate needs a deep walk of rows beyond the limit.
+    if opts.estimate != EstimateMode::Rank {
+        rows.truncate(limit);
+    }
+    if opts.estimate != EstimateMode::Off {
+        for row in &mut rows {
+            let excluded: Vec<_> = roots.iter()
+                .filter(|root| opts.unmonitored_only && is_under(root, &row.path))
+                .map(std::path::PathBuf::from).collect();
+            match sys.estimate(Path::new(&row.path), &excluded) {
+                Ok(n) => row.estimated_reclaimable_bytes = Some(n),
+                Err(e) => errs.push(format!("{}: reclaimable estimate unavailable: {e}", row.path)),
+            }
+        }
+        if opts.estimate == EstimateMode::Rank {
+            rows.sort_by(|a, b| b.estimated_reclaimable_bytes.cmp(&a.estimated_reclaimable_bytes)
+                .then_with(|| a.path.cmp(&b.path)));
+            rows.truncate(limit);
         }
     }
+    let omitted_count = count - rows.len();
+    let omitted_bytes = total_bytes - rows.iter().map(|r| r.shown_bytes(opts.unmonitored_only)).sum::<u64>();
 
     Ok(SizeChildrenReport {
+        estimate: opts.estimate,
         measured_at,
         dir: dir_key,
         unmonitored_only: opts.unmonitored_only,
@@ -1321,7 +1366,7 @@ pub fn compute_size_children(
         total_bytes,
         omitted_count,
         omitted_bytes,
-        entries: kept,
+        entries: rows,
         errors: errs,
     })
 }
@@ -1333,14 +1378,15 @@ impl SizeChildrenReport {
             .iter()
             .map(|r| {
                 format!(
-                    "{{\"path\":{},\"bytes\":{},\"unmonitored_bytes\":{},\"entries\":{},\"instant\":{},\"is_dir\":{},\"monitored\":{}}}",
+                    "{{\"path\":{},\"bytes\":{},\"unmonitored_bytes\":{},\"entries\":{},\"instant\":{},\"is_dir\":{},\"monitored\":{}{}}}",
                     json_str(&r.path),
                     r.bytes,
                     r.unmonitored_bytes,
                     r.entries,
                     r.instant,
                     r.is_dir,
-                    json_str(r.monitored.as_str())
+                    json_str(r.monitored.as_str()),
+                    self.estimate.json_fields(r.estimated_reclaimable_bytes)
                 )
             })
             .collect();
@@ -1373,8 +1419,8 @@ impl SizeChildrenReport {
         let hdr = if self.unmonitored_only { "UNMON" } else { "SIZE" };
         writeln!(
             w,
-            "{:>9} {:>9}  PATH   (* = instant kernel record)",
-            hdr, "ENTRIES"
+            "{:>9}{} {:>9}  PATH   (* = instant size record)",
+            hdr, self.estimate.heading(), "ENTRIES"
         )?;
         for r in &self.entries {
             let shown = r.shown_bytes(self.unmonitored_only);
@@ -1391,8 +1437,9 @@ impl SizeChildrenReport {
             };
             writeln!(
                 w,
-                "{:>9} {:>9}  {}{}{}",
+                "{:>9}{} {:>9}  {}{}{}",
                 human(shown),
+                self.estimate.column(r.estimated_reclaimable_bytes),
                 r.entries,
                 r.path,
                 star,
@@ -1402,7 +1449,7 @@ impl SizeChildrenReport {
         if self.omitted_count > 0 {
             writeln!(
                 w,
-                "  ... and {} smaller entries ({} total)",
+                "  ... and {} omitted entries ({} total)",
                 self.omitted_count,
                 human(self.omitted_bytes)
             )?;
@@ -1413,6 +1460,10 @@ impl SizeChildrenReport {
             if self.unmonitored_only { " (unmonitored)" } else { "" },
             human(self.total_bytes),
             self.dir
-        )
+        )?;
+        if self.estimate != EstimateMode::Off {
+            writeln!(w, "{ESTIMATE_NOTE}")?;
+        }
+        Ok(())
     }
 }
