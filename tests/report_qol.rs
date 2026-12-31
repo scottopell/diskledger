@@ -247,3 +247,22 @@ fn diff_does_not_attribute_unrelated_or_unavailable_readings() {
         assert!(text(|w| report.render_human(w)).contains("not comparable"));
     }
 }
+
+#[test]
+fn missing_root_measurement_is_not_a_deletion_or_growth() {
+    let mut full = snapshot(&[("/a", 20), ("/a/child", 12), ("/b", 50)]);
+    full.roots = vec!["/a".into(), "/b".into()];
+    let mut partial = snapshot(&[("/b", 50)]);
+    partial.roots = full.roots.clone();
+    for (base, current) in [(&full, &partial), (&partial, &full)] {
+        let report = compute_diff(base, current, 1);
+        let j = json_output(|w| report.render_json(w));
+        assert_eq!(j["unmeasured_roots"], json!(["/a"]));
+        assert_eq!(j["monitored_delta"], 0);
+        assert_eq!(j["unexplained_delta"], 0);
+        assert_eq!(j["changes"], json!([]));
+        let h = text(|w| report.render_human(w));
+        assert!(h.contains("excluded from changes: /a"));
+        assert!(!h.contains("[gone]") && !h.contains("[new]"));
+    }
+}

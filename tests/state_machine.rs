@@ -1148,11 +1148,15 @@ proptest! {
                             prop_assert_eq!(diff.other_volumes_delta, None);
                         }
 
-                        // Exact ground-truth monitored_delta over roots present in BOTH configs.
+                        // Exact monitored_delta over roots measured in both snapshots.
                         let base_roots: BTreeSet<&str> = base.roots.iter().map(|s| s.as_str()).collect();
                         let cur_roots: BTreeSet<&str> = cur.roots.iter().map(|s| s.as_str()).collect();
                         let mut expected_monitored: i64 = 0;
                         for r in base_roots.intersection(&cur_roots) {
+                            if !base.rows.contains_key(*r) || !cur.rows.contains_key(*r) {
+                                prop_assert!(diff.unmeasured_roots.iter().any(|p| p == *r));
+                                continue;
+                            }
                             let b = ground_truth_by_ts[&base.ts][*r] as i64;
                             let c = ground_truth_by_ts[&cur.ts][*r] as i64;
                             expected_monitored += c - b;

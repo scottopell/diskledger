@@ -76,7 +76,8 @@ reports show full paths. Totals and repository warnings aren't truncated.
 Zero or no limit restores the full report. Don't add a parent's size or change
 to its children's: it already includes them.
 
-`diff` compares free space with growth under roots present in both snapshots.
+`diff` compares free space with growth under roots measured in both snapshots.
+Roots missing a measurement are listed separately (`unmeasured_roots`), not as deletions.
 In JSON, `outside_delta` is the change in used space minus monitored growth.
 `unexplained_delta` subtracts the estimated change on sibling APFS volumes
 (`other_volumes_delta`) from that gap when available; otherwise it shows the

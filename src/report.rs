@@ -232,6 +232,7 @@ pub struct DiffReport {
     pub min_bytes: u64,
     pub not_in_baseline: Vec<(String, u64)>,
     pub no_longer_monitored: Vec<(String, u64)>,
+    pub unmeasured_roots: Vec<String>,
     /// All covered rows (used to build the display tree).
     pub rows: BTreeMap<String, DiffRow>,
     /// Covered rows with `|delta| >= min_bytes`, sorted by `|delta|` descending.
@@ -256,10 +257,12 @@ pub fn compute_diff(base: &Snapshot, cur: &Snapshot, min: u64) -> DiffReport {
         .filter(|r| !cur_roots.contains(*r))
         .map(|r| (r.clone(), bytes_of(base, r)))
         .collect();
-    let covered_roots: BTreeSet<&str> = base_roots
+    // A root query can fail without removing the root from the configuration.
+    // Its absence from the rows is not evidence that its contents disappeared.
+    let (covered_roots, unmeasured): (Vec<_>, Vec<_>) = base_roots
         .intersection(&cur_roots)
-        .map(|s| s.as_str())
-        .collect();
+        .map(String::as_str)
+        .partition(|&r| base.rows.contains_key(r) && cur.rows.contains_key(r));
 
     let is_covered = |p: &str| covered_roots.iter().any(|r| is_same_or_under(p, r));
 
@@ -298,9 +301,8 @@ pub fn compute_diff(base: &Snapshot, cur: &Snapshot, min: u64) -> DiffReport {
     let free = |s: &Snapshot| (s.total > 0 && s.free <= s.total).then_some(s.free);
     let free_before = free(base);
     let free_after = free(cur);
-    let shared_root = covered_roots.iter().any(|&r| base.rows.contains_key(r) && cur.rows.contains_key(r));
     let free_delta = free_before.zip(free_after)
-        .filter(|_| base.single_volume && cur.single_volume && shared_root)
+        .filter(|_| base.single_volume && cur.single_volume && !covered_roots.is_empty())
         .map(|(b, c)| c as i64 - b as i64);
     let single_vol = free_delta.is_some();
     let outside_delta = free_delta.map(|delta| -delta - monitored_delta);
@@ -355,6 +357,7 @@ pub fn compute_diff(base: &Snapshot, cur: &Snapshot, min: u64) -> DiffReport {
         min_bytes: min,
         not_in_baseline,
         no_longer_monitored,
+        unmeasured_roots: unmeasured.into_iter().map(str::to_owned).collect(),
         rows,
         changes,
         tops,
@@ -370,6 +373,7 @@ impl DiffReport {
     pub fn render_json(&self, w: &mut impl Write) -> io::Result<()> {
         let skipped: Vec<String> = self.not_in_baseline.iter().map(|(u, _)| json_str(u)).collect();
         let removed: Vec<String> = self.no_longer_monitored.iter().map(|(u, _)| json_str(u)).collect();
+        let unmeasured: Vec<_> = self.unmeasured_roots.iter().map(|p| json_str(p)).collect();
         let changes = ranked(&self.changes, self.limit).unwrap_or(&self.changes);
         let items: Vec<String> = changes
             .iter()
@@ -394,7 +398,7 @@ impl DiffReport {
                 "\"unexplained_delta\":{},\"purgeable_before\":{},\"purgeable_after\":{},",
                 "\"purgeable_delta\":{},\"apfs_snapshots_before\":{},\"apfs_snapshots_after\":{},",
                 "\"min_bytes\":{},\"not_in_baseline\":[{}],\"no_longer_monitored\":[{}],",
-                "\"total_count\":{},\"omitted_count\":{},\"changes\":[{}]}}"
+                "\"unmeasured_roots\":[{}],\"total_count\":{},\"omitted_count\":{},\"changes\":[{}]}}"
             ),
             self.since,
             self.now,
@@ -415,6 +419,7 @@ impl DiffReport {
             self.min_bytes,
             skipped.join(","),
             removed.join(","),
+            unmeasured.join(","),
             self.changes.len(),
             self.changes.len() - changes.len(),
             items.join(",")
@@ -457,7 +462,9 @@ impl DiffReport {
             human(self.min_bytes)
         )?;
 
-        if self.changes.is_empty() {
+        if self.rows.is_empty() {
+            writeln!(w, "  (no roots measured in both snapshots)")?;
+        } else if self.changes.is_empty() {
             writeln!(w, "  (nothing changed by {} or more)", human(self.min_bytes))?;
         } else if let Some(changes) = ranked(&self.changes, self.limit) {
             for change in changes {
@@ -466,6 +473,9 @@ impl DiffReport {
             print_omissions(w, changes.len(), self.changes.len())?;
         } else {
             self.print_tree(w)?;
+        }
+        for root in &self.unmeasured_roots {
+            writeln!(w, "Missing a measurement; excluded from changes: {root}")?;
         }
         for (u, bytes) in &self.not_in_baseline {
             writeln!(w, "Not in the baseline, so no change shown: {} ({} now)", u, human(*bytes))?;
