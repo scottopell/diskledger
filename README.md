@@ -83,8 +83,10 @@ In JSON, `outside_delta` is the change in used space minus monitored growth.
 whole gap. `unmonitored_volume_delta` retains its old meaning, the remainder
 when the split is available. These are differences, not proof that files
 outside the roots grew. Sharing and the timing of measurements also matter.
-The breakdown is omitted across volumes. Purgeable space and local snapshots
-are context, not additional savings.
+When roots span volumes, no measured root is shared or a capacity reading
+is missing, `free_delta` and the volume breakdown are `null`. Snapshots don't
+store volume IDs, so a common root is assumed to stay on the same volume.
+Purgeable space and local snapshots are context, not additional savings.
 
 ## Compare estimated savings
 

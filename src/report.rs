@@ -213,12 +213,12 @@ impl DiffRow {
 pub struct DiffReport {
     pub since: u64,
     pub now: u64,
-    pub free_before: u64,
-    pub free_after: u64,
-    pub free_delta: i64,
+    pub free_before: Option<u64>,
+    pub free_after: Option<u64>,
+    pub free_delta: Option<i64>,
     pub monitored_delta: i64,
     /// Gap between used-space change and monitored growth, before accounting for siblings.
-    /// None when roots span multiple volumes.
+    /// None when volume readings aren't comparable.
     pub outside_delta: Option<i64>,
     /// Estimated change in sibling APFS container volumes (e.g. VM swapfile, System, Preboot).
     pub other_volumes_delta: Option<i64>,
@@ -293,13 +293,17 @@ pub fn compute_diff(base: &Snapshot, cur: &Snapshot, min: u64) -> DiffReport {
         .iter()
         .map(|r| bytes_of(cur, r) as i64 - bytes_of(base, r) as i64)
         .sum();
-    let free_delta = cur.free as i64 - base.free as i64;
-    let single_vol = base.single_volume && cur.single_volume;
-    let outside_delta = if single_vol {
-        Some(-free_delta - monitored_delta)
-    } else {
-        None
-    };
+    // Snapshots don't store volume IDs. Require a measured root in common and
+    // valid capacity readings; a failed volume lookup stores a zero total.
+    let free = |s: &Snapshot| (s.total > 0 && s.free <= s.total).then_some(s.free);
+    let free_before = free(base);
+    let free_after = free(cur);
+    let shared_root = covered_roots.iter().any(|&r| base.rows.contains_key(r) && cur.rows.contains_key(r));
+    let free_delta = free_before.zip(free_after)
+        .filter(|_| base.single_volume && cur.single_volume && shared_root)
+        .map(|(b, c)| c as i64 - b as i64);
+    let single_vol = free_delta.is_some();
+    let outside_delta = free_delta.map(|delta| -delta - monitored_delta);
     let other_volumes_delta = if single_vol {
         match (base.other_volumes_used(), cur.other_volumes_used()) {
             (Some(b), Some(c)) => Some(c as i64 - b as i64),
@@ -336,8 +340,8 @@ pub fn compute_diff(base: &Snapshot, cur: &Snapshot, min: u64) -> DiffReport {
     DiffReport {
         since: base.ts,
         now: cur.ts,
-        free_before: base.free,
-        free_after: cur.free,
+        free_before,
+        free_after,
         free_delta,
         monitored_delta,
         outside_delta,
@@ -395,9 +399,9 @@ impl DiffReport {
             self.since,
             self.now,
             self.outside_delta.is_some(),
-            self.free_before,
-            self.free_after,
-            self.free_delta,
+            opt_u64(self.free_before),
+            opt_u64(self.free_after),
+            opt_i64(self.free_delta),
             self.monitored_delta,
             opt_i64(self.outside_delta),
             opt_i64(self.unmonitored_volume_delta),
@@ -419,14 +423,9 @@ impl DiffReport {
 
     pub fn render_human(&self, w: &mut impl Write) -> io::Result<()> {
         writeln!(w, "Snapshots: {} -> {}", fmt_ts(self.since), fmt_ts(self.now))?;
-        let volume = if self.outside_delta.is_some() { "" } else { " (first root's volume)" };
-        writeln!(
-            w,
-            "Free space{volume}: {} -> {} ({})",
-            human(self.free_before),
-            human(self.free_after),
-            human_delta(self.free_delta)
-        )?;
+        let reading = |bytes: Option<u64>| bytes.map_or_else(|| "unknown".to_string(), human);
+        writeln!(w, "Free space: {} -> {} ({})", reading(self.free_before), reading(self.free_after),
+            self.free_delta.map_or_else(|| "not comparable".into(), human_delta))?;
         writeln!(w, "Monitored folders: {}", human_delta(self.monitored_delta))?;
         if let Some(unexplained) = self.unexplained_delta() {
             if let Some(other) = self.other_volumes_delta {
@@ -434,7 +433,7 @@ impl DiffReport {
             }
             writeln!(w, "Unexplained change in space used: {}", human_delta(unexplained))?;
         } else {
-            writeln!(w, "Roots span multiple volumes; volume-wide breakdown omitted.")?;
+            writeln!(w, "No volume breakdown: multiple volumes, missing readings or no shared measured root.")?;
         }
         if let (Some(before), Some(after), Some(delta)) =
             (self.purgeable_before, self.purgeable_after, self.purgeable_delta)

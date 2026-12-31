@@ -226,3 +226,24 @@ fn scope_keeps_promotions_from_ancestors_without_listing_them() {
     assert_eq!(rep.candidates.len(), 2);
     assert_eq!(rep.mixed.len(), 1);
 }
+
+#[test]
+fn diff_does_not_attribute_unrelated_or_unavailable_readings() {
+    let base = snapshot(&[("/disk-a", 20)]);
+    let other = snapshot(&[("/disk-b", 30)]);
+    let mut unavailable = base.clone();
+    unavailable.total = 0;
+    unavailable.free = 0;
+    let mut unmeasured = other.clone();
+    unmeasured.roots = vec!["/disk-a".into(), "/disk-b".into()];
+    for current in [&other, &unavailable, &unmeasured] {
+        let report = compute_diff(&base, current, 1);
+        let j = json_output(|w| report.render_json(w));
+        assert_eq!(j["single_volume"], false);
+        for field in ["free_delta", "outside_delta", "unexplained_delta", "other_volumes_delta"] {
+            assert_eq!(j.get(field), Some(&Value::Null));
+        }
+        assert_eq!(j["free_after"].is_null(), current.total == 0);
+        assert!(text(|w| report.render_human(w)).contains("not comparable"));
+    }
+}

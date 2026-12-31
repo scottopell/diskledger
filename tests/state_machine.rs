@@ -1120,11 +1120,12 @@ proptest! {
                         let diff = compute_diff(&base, &cur, min);
 
                         // Accounting conservation (both 2-way and 3-way APFS container breakdown).
-                        if base.single_volume && cur.single_volume {
+                        let shared = base.roots.iter().any(|r| cur.roots.contains(r) && base.rows.contains_key(r) && cur.rows.contains_key(r));
+                        if base.single_volume && cur.single_volume && shared && base.total > 0 && cur.total > 0 {
                             let out = diff.outside_delta.expect("single_volume diff must have outside_delta");
                             prop_assert_eq!(
                                 diff.monitored_delta + out,
-                                -diff.free_delta,
+                                -diff.free_delta.unwrap(),
                                 "accounting conservation violated"
                             );
                             if let (Some(unmon), Some(other)) =
@@ -1132,7 +1133,7 @@ proptest! {
                             {
                                 prop_assert_eq!(
                                     diff.monitored_delta + unmon + other,
-                                    -diff.free_delta,
+                                    -diff.free_delta.unwrap(),
                                     "3-way APFS container conservation violated"
                                 );
                                 prop_assert_eq!(unmon + other, out);
@@ -1141,7 +1142,7 @@ proptest! {
                             prop_assert_eq!(
                                 diff.outside_delta,
                                 None,
-                                "multi-volume diff must omit outside_delta"
+                                "incomparable volumes must omit outside_delta"
                             );
                             prop_assert_eq!(diff.unmonitored_volume_delta, None);
                             prop_assert_eq!(diff.other_volumes_delta, None);

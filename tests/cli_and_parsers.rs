@@ -721,10 +721,15 @@ fn ranked_commands_use_stored_paths_without_accessing_them() {
             assert!(parse_args(&[cmd.into(), "--limit".into(), bad.into()]).is_err());
         }
     }
+    assert_eq!(run(&["candidates", "--no-scan", "--min=1", "/not-on-disk"])["total_count"], 2);
+    let empty = std::process::Command::new(env!("CARGO_BIN_EXE_diskledger"))
+        .env("DISKLEDGER_HOME", &home.0).args(["candidates", "--no-scan", ""]).output().unwrap();
+    assert!(!empty.status.success() && empty.stdout.is_empty());
     let status = run(&["status"]);
     assert_eq!(status["free_source"], "live");
     assert_eq!(status["roots_source"], "snapshot");
     assert_eq!(status["latest_ts"], 101);
+    assert_eq!(status["roots"][0]["recorded"], false);
     assert!(status["measured_at"].as_u64().unwrap() > 101);
     assert_eq!(store.list(), [100, 101]);
 }
@@ -735,4 +740,23 @@ fn reject_incompatible_or_misspelled_estimate_options() {
         let args: Vec<_> = format!("size {options} /example").split_whitespace().map(str::to_owned).collect();
         assert!(parse_args(&args).is_err(), "{options}");
     }
+}
+
+#[test]
+fn size_preserves_trailing_slashes_and_rejects_ambiguous_estimate_scopes() {
+    let home = TempDir::new("size-args");
+    fs::create_dir(home.0.join("dir")).unwrap();
+    fs::write(home.0.join("dir/blob"), vec![1u8; 16384]).unwrap();
+    std::os::unix::fs::symlink("dir", home.0.join("link")).unwrap();
+    let run = |args: &[&str]| std::process::Command::new(env!("CARGO_BIN_EXE_diskledger"))
+        .env("DISKLEDGER_HOME", &home.0).current_dir(&home.0).arg("size").args(args).output().unwrap();
+    assert!(!run(&["-k", "dir/blob/"]).status.success());
+    let link = run(&["-k", "link/"]);
+    assert!(link.status.success());
+    assert_eq!(link.stdout, b"16\tlink/\n");
+    assert!(!run(&["-c", "--reclaimable", "link/"]).status.success());
+    fs::write(home.0.join("config"), "root /any\ntypo 1\n").unwrap();
+    let failed = run(&["-c", "-u", "--reclaimable", "."]);
+    assert!(!failed.status.success() && failed.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("typo"));
 }

@@ -628,17 +628,23 @@ pub fn run(raw: &[String]) -> Res<()> {
         }
         Command::Size { paths, children, unmonitored, min, limit, estimate, kb, json } => {
             if children {
-                let roots = Store::open()
-                    .ok()
-                    .and_then(|st| st.config().ok())
-                    .map(|c| {
-                        c.roots
-                            .into_iter()
-                            .map(|r| normalize_path_str(&r.to_string_lossy()))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                let dir = store::canonical(&PathBuf::from(&paths[0]))?;
+                // An absent config means no exclusions. A broken config must not
+                // silently turn a request for unmonitored space into a full walk.
+                let cfg = if unmonitored {
+                    let store = Store::open()?;
+                    match store.config_path().symlink_metadata() {
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => Config::default(),
+                        _ => store.config()?,
+                    }
+                } else {
+                    Store::open().and_then(|s| s.config()).unwrap_or_default()
+                };
+                let roots: Vec<_> = cfg.roots.iter().map(|r| r.to_string_lossy().into_owned()).collect();
+                let path = std::path::Path::new(&paths[0]);
+                if estimate != EstimateMode::Off && path.components().as_path().is_symlink() {
+                    return Err("size -c cannot estimate through a symlink; specify its target directly".into());
+                }
+                let dir = store::canonical(path)?;
                 let opts = report::SizeChildrenOpts {
                     estimate,
                     min_bytes: min,
@@ -867,6 +873,9 @@ fn report_scope(
 ) -> Res<Option<String>> {
     let Some(path) = under else { return Ok(None) };
     let scope = if policy == ScanPolicy::NoScan {
+        if !std::path::Path::new(&path).is_absolute() {
+            return Err("--no-scan requires an absolute snapshot path".into());
+        }
         normalize_path_str(&path)
     } else {
         store::canonical(&PathBuf::from(path))?.to_string_lossy().into_owned()
@@ -894,10 +903,11 @@ fn cmd_status(store: &Store, json: bool) -> Res<()> {
                 let k = r.to_string_lossy();
                 let row = latest.as_ref().and_then(|s| s.rows.get(k.as_ref()));
                 format!(
-                    "{{\"path\":{},\"bytes\":{},\"flagged\":{}}}",
+                    "{{\"path\":{},\"bytes\":{},\"flagged\":{},\"recorded\":{}}}",
                     json_str(&k),
                     row.map_or(0, |r| r.bytes),
-                    row.map_or(false, |r| r.flagged)
+                    row.is_some_and(|r| r.flagged),
+                    row.is_some()
                 )
             })
             .collect();
@@ -1126,7 +1136,8 @@ fn cmd_size(paths: &[String], estimate: EstimateMode, kb: bool, json: bool) -> R
     }
     let mut rows = Vec::new();
     for p in paths {
-        let path = std::path::Path::new(p).components().as_path();
+        let path = std::path::Path::new(p);
+        let path = if estimate == EstimateMode::Off { path } else { path.components().as_path() };
         let start = std::time::Instant::now();
         let res: Result<(u64, u64, bool), String> = match std::fs::symlink_metadata(path) {
             Err(e) => Err(e.to_string()),
