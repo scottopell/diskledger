@@ -34,7 +34,7 @@ USAGE
                                     subtracts monitored subtrees from partial parents.
                                     -k prints 'KiB<TAB>path', the same as 'du -sk'.
   diskledger top [dir]              Largest directories in the latest snapshot
-  diskledger candidates             Regenerable-looking directories (build, deps, caches)
+  diskledger candidates [dir]       Build, dependency and cache matches under dir or all roots.
                                     Filter with --kind build|deps|cache, --older-than DUR;
                                     rank with --sort size|age|score.
   diskledger status                 Free space, roots, snapshots, checkpoints
@@ -46,9 +46,9 @@ USAGE
 OPTIONS
   --json            Machine-readable output (diff, size, top, candidates, status, root, doctor)
   --min SIZE        Smallest size or change to show, e.g. 100M, 2G
-  --limit N         Maximum rows to show in 'size -c'
+  --limit N         Ranked rows in diff, top, candidates or size -c (0 = unlimited)
   --depth N         Levels to show in 'top' (default 4)
-  --no-scan         Use the latest stored snapshot; do not look at the disk
+  --no-scan         Use the latest stored snapshot; use absolute paths for scopes
   --max-age DUR     Reuse the latest snapshot if newer than DUR (e.g. 60s, 5m)
   -v, --verbose     Print each directory as it is flagged
 
@@ -85,7 +85,7 @@ pub enum Command {
     Version,
     Init { dirs: Vec<String>, force: bool },
     Scan { dry_run: bool, full: bool, verbose: bool },
-    Diff { since: Option<String>, min: u64, policy: ScanPolicy, json: bool },
+    Diff { since: Option<String>, min: u64, policy: ScanPolicy, limit: Option<usize>, json: bool },
     Checkin { policy: ScanPolicy },
     Checkpoint { name: String, policy: ScanPolicy },
     Size {
@@ -97,8 +97,10 @@ pub enum Command {
         kb: bool,
         json: bool,
     },
-    Top { under: Option<String>, min: u64, depth: usize, policy: ScanPolicy, json: bool },
+    Top { under: Option<String>, min: u64, depth: usize, policy: ScanPolicy, limit: Option<usize>, json: bool },
     Candidates {
+        under: Option<String>,
+        limit: Option<usize>,
         min: u64,
         kind: Option<CandidateKind>,
         older_than: Option<u64>,
@@ -186,6 +188,12 @@ fn finish_policy(no_scan: bool, max_age: Option<u64>) -> Res<ScanPolicy> {
     }
 }
 
+fn parse_limit(val: Option<String>) -> Res<Option<usize>> {
+    let n = require_val("--limit", val)?.parse::<usize>()
+        .map_err(|_| "--limit needs a non-negative integer".to_string())?;
+    Ok((n != 0).then_some(n))
+}
+
 fn parse_max_age(val: &str) -> Res<u64> {
     parse_duration(val)
         .ok_or_else(|| format!("bad --max-age '{val}' (use e.g. 60s, 5m, 1h)"))
@@ -252,17 +260,19 @@ pub fn parse_args(raw: &[String]) -> Res<Command> {
             Ok(Command::Scan { dry_run, full, verbose })
         }
         "diff" => {
-            let t = tokenize(rest, &["--since", "--min", "--max-age"])?;
+            let t = tokenize(rest, &["--limit", "--since", "--min", "--max-age"])?;
             if t.help {
                 return Ok(Command::Help);
             }
             let mut since = None;
             let mut min = 100u64 << 20;
+            let mut limit = None;
             let mut max_age = None;
             let (mut no_scan, mut json) = (false, false);
             for (k, v) in t.opts {
                 match k.as_str() {
                     "--since" => since = Some(require_val(&k, v)?),
+                    "--limit" => limit = parse_limit(v)?,
                     "--min" => min = parse_size(&require_val(&k, v)?)?,
                     "--max-age" => max_age = Some(parse_max_age(&require_val(&k, v)?)?),
                     "--no-scan" => {
@@ -278,7 +288,7 @@ pub fn parse_args(raw: &[String]) -> Res<Command> {
             }
             reject_extra_pos("diff", &t.pos, 0)?;
             let policy = finish_policy(no_scan, max_age)?;
-            Ok(Command::Diff { since, min, policy, json })
+            Ok(Command::Diff { since, min, policy, limit, json })
         }
         "checkin" => {
             let t = tokenize(rest, &["--max-age"])?;
@@ -350,11 +360,7 @@ pub fn parse_args(raw: &[String]) -> Res<Command> {
                         unmonitored = true;
                     }
                     "--min" => min = Some(parse_size(&require_val(&k, v)?)?),
-                    "--limit" => {
-                        let s = require_val(&k, v)?;
-                        let n: usize = s.parse().map_err(|_| "--limit needs a non-negative integer".to_string())?;
-                        limit = if n == 0 { None } else { Some(n) };
-                    }
+                    "--limit" => limit = parse_limit(v)?,
                     _ => return Err(format!("unknown option '{k}' for 'size'")),
                 }
             }
@@ -378,16 +384,18 @@ pub fn parse_args(raw: &[String]) -> Res<Command> {
             })
         }
         "top" => {
-            let t = tokenize(rest, &["--min", "--depth", "--max-age"])?;
+            let t = tokenize(rest, &["--limit", "--min", "--depth", "--max-age"])?;
             if t.help {
                 return Ok(Command::Help);
             }
             let mut min = 1u64 << 30;
             let mut depth = 4usize;
+            let mut limit = None;
             let mut max_age = None;
             let (mut no_scan, mut json) = (false, false);
             for (k, v) in t.opts {
                 match k.as_str() {
+                    "--limit" => limit = parse_limit(v)?,
                     "--min" => min = parse_size(&require_val(&k, v)?)?,
                     "--depth" => {
                         let s = require_val(&k, v)?;
@@ -407,14 +415,15 @@ pub fn parse_args(raw: &[String]) -> Res<Command> {
             }
             reject_extra_pos("top", &t.pos, 1)?;
             let policy = finish_policy(no_scan, max_age)?;
-            Ok(Command::Top { under: t.pos.into_iter().next(), min, depth, policy, json })
+            Ok(Command::Top { under: t.pos.into_iter().next(), min, depth, policy, limit, json })
         }
         "candidates" => {
-            let t = tokenize(rest, &["--min", "--max-age", "--kind", "--older-than", "--sort"])?;
+            let t = tokenize(rest, &["--limit", "--min", "--max-age", "--kind", "--older-than", "--sort"])?;
             if t.help {
                 return Ok(Command::Help);
             }
             let mut min = 500u64 << 20;
+            let mut limit = None;
             let mut max_age = None;
             let mut kind = None;
             let mut older_than = None;
@@ -422,6 +431,7 @@ pub fn parse_args(raw: &[String]) -> Res<Command> {
             let (mut no_scan, mut json) = (false, false);
             for (k, v) in t.opts {
                 match k.as_str() {
+                    "--limit" => limit = parse_limit(v)?,
                     "--min" => min = parse_size(&require_val(&k, v)?)?,
                     "--max-age" => max_age = Some(parse_max_age(&require_val(&k, v)?)?),
                     "--kind" => kind = Some(CandidateKind::parse(&require_val(&k, v)?)?),
@@ -444,9 +454,9 @@ pub fn parse_args(raw: &[String]) -> Res<Command> {
                     _ => return Err(format!("unknown option '{k}' for 'candidates'")),
                 }
             }
-            reject_extra_pos("candidates", &t.pos, 0)?;
+            reject_extra_pos("candidates", &t.pos, 1)?;
             let policy = finish_policy(no_scan, max_age)?;
-            Ok(Command::Candidates { min, kind, older_than, sort, policy, json })
+            Ok(Command::Candidates { under: t.pos.into_iter().next(), min, kind, older_than, sort, policy, limit, json })
         }
         "status" => {
             let t = tokenize(rest, &[])?;
@@ -639,12 +649,28 @@ pub fn run(raw: &[String]) -> Res<()> {
     match cmd {
         Command::Init { dirs, force } => cmd_init(&store, &dirs, force),
         Command::Scan { dry_run, full, verbose } => cmd_scan(&sys, &store, dry_run, full, verbose),
-        Command::Diff { since, min, policy, json } => cmd_diff(&sys, &store, since.as_deref(), min, policy, json),
+        Command::Diff { since, min, policy, limit, json } => {
+            let cur = current_with(&sys, &store, policy, json)?;
+            let base = resolve_since_at(&store, since.as_deref(), cur.ts, sys.now())?;
+            report::diff(&base, &cur, min, json, limit);
+            Ok(())
+        }
         Command::Checkin { policy } => cmd_checkpoint(&sys, &store, policy, "checkin"),
         Command::Checkpoint { name, policy } => cmd_checkpoint(&sys, &store, policy, &name),
-        Command::Top { under, min, depth, policy, json } => cmd_top(&sys, &store, under.as_deref(), min, depth, policy, json),
-        Command::Candidates { min, kind, older_than, sort, policy, json } => {
-            cmd_candidates(&sys, &store, min, kind, older_than, sort, policy, json)
+        Command::Top { under, min, depth, policy, limit, json } => {
+            let cur = current_with(&sys, &store, policy, json)?;
+            let under = report_scope(under, policy, &cur, false)?;
+            report::top(&cur, min, depth, under.as_deref(), sys.now(), json, limit);
+            Ok(())
+        }
+        Command::Candidates { under, limit, min, kind, older_than, sort, policy, json } => {
+            let cur = current_with(&sys, &store, policy, json)?;
+            let under = report_scope(under, policy, &cur, true)?;
+            let ignore = store.config().map(|cfg| cfg.ignore_candidates.into_iter()
+                .map(|p| p.to_string_lossy().into_owned()).collect()).unwrap_or_default();
+            let opts = CandidatesOpts { min_bytes: min, kind, older_than_secs: older_than, sort, ignore };
+            report::candidates(&store, &cur, &opts, json, under.as_deref(), limit);
+            Ok(())
         }
         Command::Status { json } => cmd_status(&store, json),
         Command::Doctor { json } => cmd_doctor(&store, json),
@@ -806,13 +832,6 @@ pub fn resolve_since_at(store: &Store, since: Option<&str>, cur_ts: u64, now_ts:
     store.load(ts)
 }
 
-fn cmd_diff(sys: &dyn System, store: &Store, since: Option<&str>, min: u64, policy: ScanPolicy, json: bool) -> Res<()> {
-    let cur = current_with(sys, store, policy, json)?;
-    let base = resolve_since_at(store, since, cur.ts, sys.now())?;
-    report::diff(&base, &cur, min, json);
-    Ok(())
-}
-
 fn cmd_checkpoint(sys: &dyn System, store: &Store, policy: ScanPolicy, name: &str) -> Res<()> {
     let cur = current_with(sys, store, policy, false)?;
     if !store.list().contains(&cur.ts) {
@@ -823,71 +842,24 @@ fn cmd_checkpoint(sys: &dyn System, store: &Store, policy: ScanPolicy, name: &st
     Ok(())
 }
 
-fn cmd_top(
-    sys: &dyn System,
-    store: &Store,
-    under: Option<&str>,
-    min: u64,
-    depth: usize,
-    policy: ScanPolicy,
-    json: bool,
-) -> Res<()> {
-    let cur = current_with(sys, store, policy, json)?;
-    let under = match under {
-        Some(p) => {
-            let resolved = if matches!(policy, ScanPolicy::NoScan) {
-                normalize_path_str(p)
-            } else {
-                normalize_path_str(&store::canonical(&PathBuf::from(p))?.to_string_lossy())
-            };
-            Some(resolved)
-        }
-        None => None,
+fn report_scope(
+    under: Option<String>, policy: ScanPolicy, cur: &Snapshot, allow_ancestor: bool,
+) -> Res<Option<String>> {
+    let Some(path) = under else { return Ok(None) };
+    let scope = if policy == ScanPolicy::NoScan {
+        normalize_path_str(&path)
+    } else {
+        store::canonical(&PathBuf::from(path))?.to_string_lossy().into_owned()
     };
-    if let Some(u) = &under {
-        if !cur.rows.contains_key(u) {
-            return Err(format!(
-                "{u} is not in the snapshot (outside the monitored folders, or smaller than the recording minimum). Use: diskledger size {u}"
-            ));
-        }
+    if !cur.rows.contains_key(&scope) && !(allow_ancestor && cur.subtree(&scope).next().is_some()) {
+        return Err(format!("{scope} is not in the snapshot. Use an absolute recorded path or try: diskledger size {scope}"));
     }
-    report::top(&cur, min, depth, under.as_deref(), sys.now(), json);
-    Ok(())
-}
-
-fn cmd_candidates(
-    sys: &dyn System,
-    store: &Store,
-    min: u64,
-    kind: Option<CandidateKind>,
-    older_than: Option<u64>,
-    sort: CandidateSort,
-    policy: ScanPolicy,
-    json: bool,
-) -> Res<()> {
-    let cur = current_with(sys, store, policy, json)?;
-    let ignore = store
-        .config()
-        .map(|c| {
-            c.ignore_candidates
-                .into_iter()
-                .map(|p| normalize_path_str(&p.to_string_lossy()))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let opts = CandidatesOpts {
-        min_bytes: min,
-        kind,
-        older_than_secs: older_than,
-        sort,
-        ignore,
-    };
-    report::candidates(store, &cur, &opts, json);
-    Ok(())
+    Ok(Some(scope))
 }
 
 fn cmd_status(store: &Store, json: bool) -> Res<()> {
     let cfg = store.config()?;
+    let measured_at = now();
     let vi = kstat::volume_info(&cfg.roots[0]).map_err(|e| e.to_string())?;
     let snaps = store.list();
     let latest = store.latest();
@@ -913,7 +885,7 @@ fn cmd_status(store: &Store, json: bool) -> Res<()> {
         let apfs_snaps: Vec<String> = vi.snapshots.iter().map(|s| json_str(s)).collect();
         let opt_u64 = |v: Option<u64>| v.map_or_else(|| "null".to_string(), |x| x.to_string());
         println!(
-            "{{\"free\":{},\"total\":{},\"purgeable\":{},\"volume_used\":{},\"other_volumes_used\":{},\"apfs_snapshots\":[{}],\"snapshots\":{},\"latest_ts\":{},\"flagged_dirs\":{},\"roots\":[{}],\"checkpoints\":[{}]}}",
+            "{{\"free_source\":\"live\",\"measured_at\":{measured_at},\"roots_source\":\"snapshot\",\"free\":{},\"total\":{},\"purgeable\":{},\"volume_used\":{},\"other_volumes_used\":{},\"apfs_snapshots\":[{}],\"snapshots\":{},\"latest_ts\":{},\"flagged_dirs\":{},\"roots\":[{}],\"checkpoints\":[{}]}}",
             vi.free,
             vi.total,
             opt_u64(vi.purgeable),
@@ -945,7 +917,8 @@ fn cmd_status(store: &Store, json: bool) -> Res<()> {
         format!("; {}", extra.join(", "))
     };
     println!(
-        "Free space: {} of {} ({:.0}% used{})",
+        "Live free space ({}; first root's volume): {} of {} ({:.0}% used{})",
+        fmt_ts(measured_at),
         human(vi.free),
         human(vi.total),
         100.0 * (1.0 - vi.free as f64 / vi.total.max(1) as f64),
@@ -973,7 +946,7 @@ fn cmd_status(store: &Store, json: bool) -> Res<()> {
     if let Some(l) = store.last_scan() {
         println!("Last flagging scan: {}", l.trim());
     }
-    println!("Monitored directories:");
+    println!("Monitored directories (sizes from latest snapshot):");
     for r in &cfg.roots {
         let k = r.to_string_lossy();
         match latest.as_ref().and_then(|s| s.rows.get(k.as_ref())) {
@@ -1126,7 +1099,9 @@ fn cmd_doctor(store: &Store, json: bool) -> Res<()> {
 fn cmd_size(paths: &[String], kb: bool, json: bool) -> Res<()> {
     let mut items = Vec::new();
     let mut failed = false;
+    let measured_at = now();
     if !json && !kb {
+        println!("Live sizes as of {}", fmt_ts(measured_at));
         println!("{:>9} {:>9}  PATH   (* = instant kernel record)", "SIZE", "ENTRIES");
     }
     for p in paths {
@@ -1145,7 +1120,7 @@ fn cmd_size(paths: &[String], kb: bool, json: bool) -> Res<()> {
             Ok((bytes, entries, instant)) => {
                 if json {
                     items.push(format!(
-                        "{{\"path\":{},\"bytes\":{},\"entries\":{},\"instant\":{},\"ms\":{:.1}}}",
+                        "{{\"source\":\"live\",\"measured_at\":{measured_at},\"path\":{},\"bytes\":{},\"entries\":{},\"instant\":{},\"ms\":{:.1}}}",
                         json_str(p), bytes, entries, instant, ms
                     ));
                 } else if kb {

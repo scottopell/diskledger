@@ -136,6 +136,19 @@ fn bytes_of(s: &Snapshot, p: &str) -> u64 {
     s.rows.get(p).map(|r| r.bytes).unwrap_or(0)
 }
 
+/// A positive limit switches tree reports to ranked rows, even when all fit.
+fn ranked<T>(rows: &[T], limit: Option<usize>) -> Option<&[T]> {
+    let n = limit.filter(|&n| n > 0)?;
+    Some(&rows[..n.min(rows.len())])
+}
+
+fn print_omissions(w: &mut impl Write, shown: usize, total: usize) -> io::Result<()> {
+    if shown < total {
+        writeln!(w, "  Showing {shown} of {total} matches ({} omitted).", total - shown)?;
+    }
+    Ok(())
+}
+
 /// Map each path to its children, and list the paths with no recorded parent.
 fn tree<'a>(paths: &BTreeSet<&'a str>) -> (BTreeMap<&'a str, Vec<&'a str>>, Vec<&'a str>) {
     let mut kids: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -175,6 +188,27 @@ pub struct DiffRow {
     pub status: DiffStatus,
 }
 
+impl DiffRow {
+    fn print(&self, w: &mut impl Write, indent: usize) -> io::Result<()> {
+        let p = self.path.as_str();
+        let tag = match self.status {
+            DiffStatus::New => "  [new]",
+            DiffStatus::Gone => "  [gone]",
+            DiffStatus::Changed => "",
+        };
+        let name = if indent == 0 { p } else { base_name(p) };
+        writeln!(
+            w,
+            "{:>9} {:>9}  {}{}{}",
+            human_delta(self.delta),
+            human(self.after),
+            "  ".repeat(indent),
+            name,
+            tag
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffReport {
     pub since: u64,
@@ -183,11 +217,12 @@ pub struct DiffReport {
     pub free_after: u64,
     pub free_delta: i64,
     pub monitored_delta: i64,
-    /// None when roots span multiple volumes so a single free-space delta does not apply.
+    /// Gap between used-space change and monitored growth, before accounting for siblings.
+    /// None when roots span multiple volumes.
     pub outside_delta: Option<i64>,
-    /// Change in sibling APFS container volumes (e.g. VM swapfile, System, Preboot).
+    /// Estimated change in sibling APFS container volumes (e.g. VM swapfile, System, Preboot).
     pub other_volumes_delta: Option<i64>,
-    /// Change in unmonitored space strictly on this volume (`outside_delta - other_volumes_delta`).
+    /// Legacy name for the residual after subtracting the sibling estimate, not a location.
     pub unmonitored_volume_delta: Option<i64>,
     pub purgeable_before: Option<u64>,
     pub purgeable_after: Option<u64>,
@@ -203,6 +238,8 @@ pub struct DiffReport {
     pub changes: Vec<DiffRow>,
     /// Covered top-level roots present in `rows`.
     pub tops: Vec<String>,
+    /// Render only the first N ranked changes; None and zero preserve the tree.
+    pub limit: Option<usize>,
 }
 
 pub fn compute_diff(base: &Snapshot, cur: &Snapshot, min: u64) -> DiffReport {
@@ -317,15 +354,20 @@ pub fn compute_diff(base: &Snapshot, cur: &Snapshot, min: u64) -> DiffReport {
         rows,
         changes,
         tops,
+        limit: None,
     }
 }
 
 impl DiffReport {
+    fn unexplained_delta(&self) -> Option<i64> {
+        self.unmonitored_volume_delta.or(self.outside_delta)
+    }
+
     pub fn render_json(&self, w: &mut impl Write) -> io::Result<()> {
         let skipped: Vec<String> = self.not_in_baseline.iter().map(|(u, _)| json_str(u)).collect();
         let removed: Vec<String> = self.no_longer_monitored.iter().map(|(u, _)| json_str(u)).collect();
-        let items: Vec<String> = self
-            .changes
+        let changes = ranked(&self.changes, self.limit).unwrap_or(&self.changes);
+        let items: Vec<String> = changes
             .iter()
             .map(|r| {
                 format!(
@@ -341,9 +383,18 @@ impl DiffReport {
         let opt_u64 = |v: Option<u64>| v.map_or_else(|| "null".to_string(), |x| x.to_string());
         writeln!(
             w,
-            "{{\"since\":{},\"now\":{},\"free_before\":{},\"free_after\":{},\"free_delta\":{},\"monitored_delta\":{},\"outside_delta\":{},\"unmonitored_volume_delta\":{},\"other_volumes_delta\":{},\"purgeable_before\":{},\"purgeable_after\":{},\"purgeable_delta\":{},\"apfs_snapshots_before\":{},\"apfs_snapshots_after\":{},\"min_bytes\":{},\"not_in_baseline\":[{}],\"no_longer_monitored\":[{}],\"changes\":[{}]}}",
+            concat!(
+                "{{\"source\":\"snapshot\",\"since\":{},\"now\":{},\"single_volume\":{},",
+                "\"free_before\":{},\"free_after\":{},\"free_delta\":{},\"monitored_delta\":{},",
+                "\"outside_delta\":{},\"unmonitored_volume_delta\":{},\"other_volumes_delta\":{},",
+                "\"unexplained_delta\":{},\"purgeable_before\":{},\"purgeable_after\":{},",
+                "\"purgeable_delta\":{},\"apfs_snapshots_before\":{},\"apfs_snapshots_after\":{},",
+                "\"min_bytes\":{},\"not_in_baseline\":[{}],\"no_longer_monitored\":[{}],",
+                "\"total_count\":{},\"omitted_count\":{},\"changes\":[{}]}}"
+            ),
             self.since,
             self.now,
+            self.outside_delta.is_some(),
             self.free_before,
             self.free_after,
             self.free_delta,
@@ -351,6 +402,7 @@ impl DiffReport {
             opt_i64(self.outside_delta),
             opt_i64(self.unmonitored_volume_delta),
             opt_i64(self.other_volumes_delta),
+            opt_i64(self.unexplained_delta()),
             opt_u64(self.purgeable_before),
             opt_u64(self.purgeable_after),
             opt_i64(self.purgeable_delta),
@@ -359,20 +411,45 @@ impl DiffReport {
             self.min_bytes,
             skipped.join(","),
             removed.join(","),
+            self.changes.len(),
+            self.changes.len() - changes.len(),
             items.join(",")
         )
     }
 
     pub fn render_human(&self, w: &mut impl Write) -> io::Result<()> {
+        writeln!(w, "Snapshots: {} -> {}", fmt_ts(self.since), fmt_ts(self.now))?;
+        let volume = if self.outside_delta.is_some() { "" } else { " (first root's volume)" };
         writeln!(
             w,
-            "Since {} ({} ago). Free space: {} -> {} ({})",
-            fmt_ts(self.since),
-            fmt_age(self.now.saturating_sub(self.since)),
+            "Free space{volume}: {} -> {} ({})",
             human(self.free_before),
             human(self.free_after),
             human_delta(self.free_delta)
         )?;
+        writeln!(w, "Monitored folders: {}", human_delta(self.monitored_delta))?;
+        if let Some(unexplained) = self.unexplained_delta() {
+            if let Some(other) = self.other_volumes_delta {
+                writeln!(w, "Other APFS volumes (estimated): {}", human_delta(other))?;
+            }
+            writeln!(w, "Unexplained change in space used: {}", human_delta(unexplained))?;
+        } else {
+            writeln!(w, "Roots span multiple volumes; volume-wide breakdown omitted.")?;
+        }
+        if let (Some(before), Some(after), Some(delta)) =
+            (self.purgeable_before, self.purgeable_after, self.purgeable_delta)
+        {
+            writeln!(
+                w,
+                "APFS purgeable space: {} -> {} ({})",
+                human(before),
+                human(after),
+                human_delta(delta)
+            )?;
+        }
+        if let (Some(before), Some(after)) = (self.apfs_snapshots_before, self.apfs_snapshots_after) {
+            writeln!(w, "Local APFS snapshots: {before} -> {after}")?;
+        }
         writeln!(
             w,
             "{:>9} {:>9}  PATH   (changes of at least {})",
@@ -381,6 +458,26 @@ impl DiffReport {
             human(self.min_bytes)
         )?;
 
+        if self.changes.is_empty() {
+            writeln!(w, "  (nothing changed by {} or more)", human(self.min_bytes))?;
+        } else if let Some(changes) = ranked(&self.changes, self.limit) {
+            for change in changes {
+                change.print(w, 0)?;
+            }
+            print_omissions(w, changes.len(), self.changes.len())?;
+        } else {
+            self.print_tree(w)?;
+        }
+        for (u, bytes) in &self.not_in_baseline {
+            writeln!(w, "Not in the baseline, so no change shown: {} ({} now)", u, human(*bytes))?;
+        }
+        for (u, bytes) in &self.no_longer_monitored {
+            writeln!(w, "No longer monitored, so no change shown: {} ({} in baseline)", u, human(*bytes))?;
+        }
+        Ok(())
+    }
+
+    fn print_tree(&self, w: &mut impl Write) -> io::Result<()> {
         let paths: BTreeSet<&str> = self.rows.keys().map(|s| s.as_str()).collect();
         let (kids, _) = tree(&paths);
 
@@ -395,79 +492,8 @@ impl DiffReport {
             has_sig.insert(p, own || child_sig);
         }
 
-        let mut shown = 0;
         for top in &self.tops {
-            shown += self.print_diff_node(w, top.as_str(), 0, &kids, &has_sig)?;
-        }
-        if shown == 0 {
-            writeln!(w, "  (nothing changed by {} or more)", human(self.min_bytes))?;
-        }
-        for (u, bytes) in &self.not_in_baseline {
-            writeln!(w, "Not in the baseline, so no change shown: {} ({} now)", u, human(*bytes))?;
-        }
-        for (u, bytes) in &self.no_longer_monitored {
-            writeln!(w, "No longer monitored, so no change shown: {} ({} in baseline)", u, human(*bytes))?;
-        }
-        match self.outside_delta {
-            Some(out) => {
-                match (self.unmonitored_volume_delta, self.other_volumes_delta) {
-                    (Some(unmon), Some(other)) if other.unsigned_abs() >= (64 << 20) => {
-                        writeln!(
-                            w,
-                            "Monitored folders changed by {}; unmonitored space on this volume by {}; other container volumes (VM/System) by {}.",
-                            human_delta(self.monitored_delta),
-                            human_delta(unmon),
-                            human_delta(other)
-                        )?;
-                    }
-                    _ => {
-                        writeln!(
-                            w,
-                            "Monitored folders changed by {}; everything else on the volume by {}.",
-                            human_delta(self.monitored_delta),
-                            human_delta(out)
-                        )?;
-                    }
-                }
-                if let (Some(pb), Some(pa), Some(pd)) =
-                    (self.purgeable_before, self.purgeable_after, self.purgeable_delta)
-                {
-                    if pd.unsigned_abs() >= (64 << 20) || (pa >= (512 << 20) && out > 0) {
-                        writeln!(
-                            w,
-                            "  APFS purgeable space: {} -> {} ({}).",
-                            human(pb),
-                            human(pa),
-                            human_delta(pd)
-                        )?;
-                    }
-                }
-                if let (Some(sb), Some(sa)) =
-                    (self.apfs_snapshots_before, self.apfs_snapshots_after)
-                {
-                    if sa > 0 || sb != sa {
-                        writeln!(
-                            w,
-                            "  Local APFS snapshots: {} -> {} (snapshots can pin freed blocks).",
-                            sb, sa
-                        )?;
-                    }
-                }
-                let actionable = self.unmonitored_volume_delta.unwrap_or(out);
-                if actionable.unsigned_abs() >= self.min_bytes.max(256 << 20) {
-                    writeln!(
-                        w,
-                        "  Hunt unmonitored space with 'diskledger size -c ~' or track a folder with 'diskledger root add <path>'."
-                    )?;
-                }
-            }
-            None => {
-                writeln!(
-                    w,
-                    "Monitored folders changed by {} (roots span multiple volumes; volume-wide breakdown omitted).",
-                    human_delta(self.monitored_delta)
-                )?;
-            }
+            self.print_diff_node(w, top.as_str(), 0, &kids, &has_sig)?;
         }
         Ok(())
     }
@@ -479,27 +505,12 @@ impl DiffReport {
         indent: usize,
         kids: &BTreeMap<&str, Vec<&str>>,
         has_sig: &BTreeMap<&str, bool>,
-    ) -> io::Result<usize> {
+    ) -> io::Result<()> {
         if !*has_sig.get(p).unwrap_or(&false) {
-            return Ok(0);
+            return Ok(());
         }
         let r = &self.rows[p];
-        let tag = match r.status {
-            DiffStatus::New => "  [new]",
-            DiffStatus::Gone => "  [gone]",
-            DiffStatus::Changed => "",
-        };
-        let name = if indent == 0 { p } else { base_name(p) };
-        writeln!(
-            w,
-            "{:>9} {:>9}  {}{}{}",
-            human_delta(r.delta),
-            human(r.after),
-            "  ".repeat(indent),
-            name,
-            tag
-        )?;
-        let mut n = 1;
+        r.print(w, indent)?;
         if let Some(cs) = kids.get(p) {
             let mut cs = cs.clone();
             cs.sort_by(|a, b| {
@@ -510,15 +521,16 @@ impl DiffReport {
                     .then_with(|| a.cmp(b))
             });
             for c in cs {
-                n += self.print_diff_node(w, c, indent + 1, kids, has_sig)?;
+                self.print_diff_node(w, c, indent + 1, kids, has_sig)?;
             }
         }
-        Ok(n)
+        Ok(())
     }
 }
 
-pub fn diff(base: &Snapshot, cur: &Snapshot, min: u64, json: bool) {
-    let rep = compute_diff(base, cur, min);
+pub fn diff(base: &Snapshot, cur: &Snapshot, min: u64, json: bool, limit: Option<usize>) {
+    let mut rep = compute_diff(base, cur, min);
+    rep.limit = limit;
     let mut out = io::stdout().lock();
     let _ = if json { rep.render_json(&mut out) } else { rep.render_human(&mut out) };
 }
@@ -542,6 +554,8 @@ pub struct TopReport {
     pub tree_order: Vec<TopNode>,
     /// Nodes within `max_depth` with `bytes >= min_bytes`, sorted by `bytes` descending.
     pub dirs: Vec<TopNode>,
+    /// Render only the first N ranked directories; None and zero preserve the tree.
+    pub limit: Option<usize>,
 }
 
 pub fn compute_top(s: &Snapshot, min: u64, max_depth: usize, under: Option<&str>) -> TopReport {
@@ -565,7 +579,7 @@ pub fn compute_top(s: &Snapshot, min: u64, max_depth: usize, under: Option<&str>
         .collect();
     dirs.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
 
-    TopReport { ts: s.ts, free: s.free, min_bytes: min, max_depth, tree_order, dirs }
+    TopReport { ts: s.ts, free: s.free, min_bytes: min, max_depth, tree_order, dirs, limit: None }
 }
 
 fn collect_top(
@@ -602,8 +616,8 @@ fn collect_top(
 
 impl TopReport {
     pub fn render_json(&self, w: &mut impl Write) -> io::Result<()> {
-        let items: Vec<String> = self
-            .dirs
+        let dirs = ranked(&self.dirs, self.limit).unwrap_or(&self.dirs);
+        let items: Vec<String> = dirs
             .iter()
             .map(|r| {
                 format!(
@@ -615,7 +629,18 @@ impl TopReport {
                 )
             })
             .collect();
-        writeln!(w, "{{\"ts\":{},\"free\":{},\"dirs\":[{}]}}", self.ts, self.free, items.join(","))
+        writeln!(
+            w,
+            concat!(
+                "{{\"source\":\"snapshot\",\"ts\":{},\"free\":{},",
+                "\"total_count\":{},\"omitted_count\":{},\"dirs\":[{}]}}"
+            ),
+            self.ts,
+            self.free,
+            self.dirs.len(),
+            self.dirs.len() - dirs.len(),
+            items.join(",")
+        )
     }
 
     pub fn render_human(&self, w: &mut impl Write, now_ts: u64) -> io::Result<()> {
@@ -633,24 +658,38 @@ impl TopReport {
             "ENTRIES",
             human(self.min_bytes)
         )?;
-        for n in &self.tree_order {
-            let name = if n.depth == 0 { n.path.as_str() } else { base_name(&n.path) };
+        let ranked_dirs = ranked(&self.dirs, self.limit);
+        for n in ranked_dirs.unwrap_or(&self.tree_order) {
+            let indent = if ranked_dirs.is_some() { 0 } else { n.depth };
+            let name = if indent == 0 { n.path.as_str() } else { base_name(&n.path) };
             writeln!(
                 w,
                 "{:>9} {:>9}  {}{}{}",
                 human(n.bytes),
                 n.entries,
-                "  ".repeat(n.depth),
+                "  ".repeat(indent),
                 name,
                 if n.flagged { " *" } else { "" }
             )?;
+        }
+        if let Some(dirs) = ranked_dirs {
+            print_omissions(w, dirs.len(), self.dirs.len())?;
         }
         Ok(())
     }
 }
 
-pub fn top(s: &Snapshot, min: u64, max_depth: usize, under: Option<&str>, now_ts: u64, json: bool) {
-    let rep = compute_top(s, min, max_depth, under);
+pub fn top(
+    s: &Snapshot,
+    min: u64,
+    max_depth: usize,
+    under: Option<&str>,
+    now_ts: u64,
+    json: bool,
+    limit: Option<usize>,
+) {
+    let mut rep = compute_top(s, min, max_depth, under);
+    rep.limit = limit;
     let mut out = io::stdout().lock();
     let _ = if json { rep.render_json(&mut out) } else { rep.render_human(&mut out, now_ts) };
 }
@@ -747,6 +786,8 @@ pub struct CandidatesReport {
     pub sort: CandidateSort,
     pub candidates: Vec<CandidateItem>,
     pub mixed: Vec<MixedItem>,
+    /// Limit candidate rows only, never totals or mixed-repository notices.
+    pub limit: Option<usize>,
 }
 
 /// Regenerable-looking directories with category, git origin, and blended staleness.
@@ -756,6 +797,16 @@ pub struct CandidatesReport {
 /// `mixed` instead of as a candidate; its repository-free direct children take its place.
 /// Pure with respect to the monitored filesystem: reads only `cur` and stored snapshots.
 pub fn compute_candidates(store: &Store, cur: &Snapshot, opts: &CandidatesOpts) -> CandidatesReport {
+    compute_candidates_under(store, cur, opts, None)
+}
+
+/// Scope candidate selection without losing enclosing repositories or opened containers.
+pub fn compute_candidates_under(
+    store: &Store,
+    cur: &Snapshot,
+    opts: &CandidatesOpts,
+    under: Option<&str>,
+) -> CandidatesReport {
     let norm_ignore: Vec<String> = opts.ignore.iter().map(|s| normalize_path_str(s)).collect();
     let is_ignored = |p: &str| norm_ignore.iter().any(|ig| is_same_or_under(p, ig));
 
@@ -767,6 +818,14 @@ pub fn compute_candidates(store: &Store, cur: &Snapshot, opts: &CandidatesOpts) 
     // Rows iterate parents before children, so `picks` already holds any picked ancestor.
     for (p, r) in &cur.rows {
         let p = p.as_str();
+        // An ancestor may promote its direct children, but must not itself be
+        // selected (which would suppress all matches in the requested subtree).
+        let in_scope = match under {
+            None => true,
+            Some(u) if is_same_or_under(p, u) => true,
+            Some(u) if is_under(u, p) => false,
+            Some(_) => continue,
+        };
         if r.bytes < opts.min_bytes || is_ignored(p) {
             continue;
         }
@@ -784,10 +843,14 @@ pub fn compute_candidates(store: &Store, cur: &Snapshot, opts: &CandidatesOpts) 
         };
         let repos = nested_repos(cur, p);
         if repos.is_empty() {
-            picks.push((p, kind));
+            if in_scope {
+                picks.push((p, kind));
+            }
         } else {
             opened.insert(p, kind);
-            mixed.push((p, repos));
+            if in_scope {
+                mixed.push((p, repos));
+            }
         }
     }
 
@@ -863,23 +926,12 @@ pub fn compute_candidates(store: &Store, cur: &Snapshot, opts: &CandidatesOpts) 
         })
         .collect();
 
-    match opts.sort {
-        CandidateSort::Size => candidates.sort_by(|a, b| {
-            b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path))
-        }),
-        CandidateSort::Age => candidates.sort_by(|a, b| {
-            b.idle_secs
-                .cmp(&a.idle_secs)
-                .then_with(|| b.bytes.cmp(&a.bytes))
-                .then_with(|| a.path.cmp(&b.path))
-        }),
-        CandidateSort::Score => candidates.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
-                .then_with(|| b.bytes.cmp(&a.bytes))
-                .then_with(|| a.path.cmp(&b.path))
-        }),
-    }
+    let rank = |c: &CandidateItem| match opts.sort {
+        CandidateSort::Size => c.bytes,
+        CandidateSort::Age => c.idle_secs,
+        CandidateSort::Score => c.score,
+    };
+    candidates.sort_by(|a, b| rank(b).cmp(&rank(a)).then_with(|| a.path.cmp(&b.path)));
 
     let total_bytes: u64 = candidates.iter().map(|c| c.bytes).sum();
     let mixed = mixed
@@ -901,6 +953,7 @@ pub fn compute_candidates(store: &Store, cur: &Snapshot, opts: &CandidatesOpts) 
         sort: opts.sort,
         candidates,
         mixed,
+        limit: None,
     }
 }
 
@@ -912,8 +965,8 @@ impl CandidatesReport {
                 .map(json_str)
                 .unwrap_or_else(|| "null".to_string())
         };
-        let items: Vec<String> = self
-            .candidates
+        let candidates = ranked(&self.candidates, self.limit).unwrap_or(&self.candidates);
+        let items: Vec<String> = candidates
             .iter()
             .map(|c| {
                 format!(
@@ -947,11 +1000,19 @@ impl CandidatesReport {
             .collect();
         writeln!(
             w,
-            "{{\"ts\":{},\"history_starts\":{},\"total_bytes\":{},\"sort\":{},\"candidates\":[{}],\"mixed\":[{}]}}",
+            concat!(
+                "{{\"source\":\"snapshot\",\"ts\":{},\"history_starts\":{},\"total_bytes\":{},\"sort\":{},",
+                "\"has_git_metadata\":{},\"has_mtime_metadata\":{},\"total_count\":{},\"omitted_count\":{},",
+                "\"candidates\":[{}],\"mixed\":[{}]}}"
+            ),
             self.ts,
             self.history_starts,
             self.total_bytes,
             json_str(self.sort.as_str()),
+            self.has_git_metadata,
+            self.has_mtime_metadata,
+            self.candidates.len(),
+            self.candidates.len() - candidates.len(),
             items.join(","),
             mixed_items.join(",")
         )
@@ -960,19 +1021,25 @@ impl CandidatesReport {
     pub fn render_human(&self, w: &mut impl Write) -> io::Result<()> {
         writeln!(
             w,
-            "{} regenerable-looking directories of at least {}, {} in total (sorted by {}). History goes back {}.",
-            self.candidates.len(),
-            human(self.min_bytes),
-            human(self.total_bytes),
-            self.sort.as_str(),
+            "Snapshot {}. History goes back {}.",
+            fmt_ts(self.ts),
             fmt_age(self.ts.saturating_sub(self.history_starts))
         )?;
         writeln!(
             w,
-            "{:>9} {:<5} {:>8} {:<8}  PATH",
-            "SIZE", "KIND", "IDLE", "ORIGIN"
+            "Candidates: {} of at least {}, {} in total (sorted by {}).",
+            self.candidates.len(),
+            human(self.min_bytes),
+            human(self.total_bytes),
+            self.sort.as_str()
         )?;
-        for c in &self.candidates {
+        writeln!(
+            w,
+            "{:>9} {:<5} {:>8} {:<8}  PATH",
+            "SIZE", "KIND", "EST. AGE", "ORIGIN"
+        )?;
+        let candidates = ranked(&self.candidates, self.limit).unwrap_or(&self.candidates);
+        for c in candidates {
             let orig = match c.origin {
                 CandidateOrigin::Worktree => "worktree",
                 CandidateOrigin::Repo => "repo",
@@ -988,8 +1055,9 @@ impl CandidatesReport {
                 c.path
             )?;
         }
+        print_omissions(w, candidates.len(), self.candidates.len())?;
         if !self.mixed.is_empty() {
-            writeln!(w, "Not candidates: named like build output but holding git repositories.")?;
+            writeln!(w, "Not candidates: these directories contain Git repositories.")?;
             for m in &self.mixed {
                 writeln!(
                     w,
@@ -1012,12 +1080,20 @@ impl CandidatesReport {
                 "Note: snapshot predates mtime metadata; idle times are bounded by snapshot history until next scan."
             )?;
         }
-        writeln!(w, "Matched by directory/cache rules only. Not checked: whether a process is using it, or who owns it.")
+        writeln!(w, "Size is not savings. Age reflects changes, not use. Activity and ownership are not checked.")
     }
 }
 
-pub fn candidates(store: &Store, cur: &Snapshot, opts: &CandidatesOpts, json: bool) {
-    let rep = compute_candidates(store, cur, opts);
+pub fn candidates(
+    store: &Store,
+    cur: &Snapshot,
+    opts: &CandidatesOpts,
+    json: bool,
+    under: Option<&str>,
+    limit: Option<usize>,
+) {
+    let mut rep = compute_candidates_under(store, cur, opts, under);
+    rep.limit = limit;
     let mut out = io::stdout().lock();
     let _ = if json { rep.render_json(&mut out) } else { rep.render_human(&mut out) };
 }
@@ -1065,6 +1141,7 @@ impl ChildSizeRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SizeChildrenReport {
+    pub measured_at: u64,
     pub dir: String,
     pub unmonitored_only: bool,
     pub min_bytes: u64,
@@ -1081,6 +1158,7 @@ pub fn compute_size_children(
     roots: &[String],
     opts: &SizeChildrenOpts,
 ) -> Res<SizeChildrenReport> {
+    let measured_at = sys.now();
     let dir_key = normalize_path_str(&dir.to_string_lossy());
     let parent_dev = match sys.dir_dev(dir) {
         Ok(Some(d)) => d,
@@ -1236,6 +1314,7 @@ pub fn compute_size_children(
     }
 
     Ok(SizeChildrenReport {
+        measured_at,
         dir: dir_key,
         unmonitored_only: opts.unmonitored_only,
         min_bytes: opts.min_bytes,
@@ -1268,7 +1347,8 @@ impl SizeChildrenReport {
         let errs: Vec<String> = self.errors.iter().map(|e| json_str(e)).collect();
         writeln!(
             w,
-            "{{\"path\":{},\"unmonitored_only\":{},\"min_bytes\":{},\"total_bytes\":{},\"omitted_count\":{},\"omitted_bytes\":{},\"entries\":[{}],\"errors\":[{}]}}",
+            "{{\"source\":\"live\",\"measured_at\":{},\"path\":{},\"unmonitored_only\":{},\"min_bytes\":{},\"total_bytes\":{},\"omitted_count\":{},\"omitted_bytes\":{},\"entries\":[{}],\"errors\":[{}]}}",
+            self.measured_at,
             json_str(&self.dir),
             self.unmonitored_only,
             self.min_bytes,
@@ -1289,6 +1369,7 @@ impl SizeChildrenReport {
     }
 
     pub fn render_human(&self, w: &mut impl Write) -> io::Result<()> {
+        writeln!(w, "Live sizes as of {}", fmt_ts(self.measured_at))?;
         let hdr = if self.unmonitored_only { "UNMON" } else { "SIZE" };
         writeln!(
             w,
@@ -1328,7 +1409,7 @@ impl SizeChildrenReport {
         }
         writeln!(
             w,
-            "Total{}: {} across {}",
+            "Sum of entries{}: {} across {} (hard links may repeat)",
             if self.unmonitored_only { " (unmonitored)" } else { "" },
             human(self.total_bytes),
             self.dir

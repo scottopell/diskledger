@@ -41,7 +41,7 @@ diskledger diff                # what changed since the last checkin
 | `checkpoint <name>` | Named baseline | Snapshot only |
 | `size <path>...` | Size of any path right now; `-c` sorts immediate children, `-u` focuses on unmonitored space, `-k` matches `du -sk` | No |
 | `top [dir]` | Largest directories | Snapshot only |
-| `candidates` | Regenerable build/dep/cache directories with category, git origin (`repo`/`worktree`), and idle time (`--kind`, `--older-than`, `--sort`) | Snapshot only |
+| `candidates [dir]` | Build/dep/cache matches under a directory or across all roots, with category, git origin and estimated age (`--kind`, `--older-than`, `--sort`) | Snapshot only |
 | `status` | Free space (including APFS purgeable, sibling container volumes, local snapshots), roots, snapshots, checkpoints | No |
 | `doctor` | Verify the private APFS `fsctl` ABI against `apfs.util -S` | Temp dir only |
 | `agent install` | Run `scan` every 15 minutes through launchd | Installs a LaunchAgent |
@@ -55,14 +55,36 @@ list immediate children (including dotfiles) sorted largest-first in parallel, o
 `size -c -u ~` to skip already-monitored folders and subtract monitored subtrees
 from partial parents like `~/Library`.
 
-`diff` ends with how much of the free-space change the monitored folders
-account for and how much happened elsewhere on the volume (`outside_delta`
-in JSON, split into `unmonitored_volume_delta` vs `other_volumes_delta` for
-sibling APFS container volumes like VM swap, plus `purgeable_delta` and local
-APFS snapshot counts). A large unmonitored figure points to `size -c ~` or
-`root add <path>`.
-Add `--no-scan` to report from the latest stored snapshot without touching the
-disk, or `--max-age 5m` to reuse a recent background scan when fresh enough.
+## When space is low
+
+```bash
+diskledger status
+diskledger diff --since 2h --limit 10 --no-scan
+diskledger candidates ~/dev --limit 5 --no-scan
+diskledger top ~/dev --limit 5 --no-scan
+```
+
+`status` reads free space **now** on the first root's volume. Its directory
+sizes come from the latest snapshot. `diff`, `top` and `candidates` show
+snapshot times. Use `--no-scan` with recorded absolute paths to avoid looking
+at monitored directories, `--max-age 5m` to reuse recent data, or neither
+to take a fresh snapshot. `size` always measures live.
+
+`--limit N` ranks matches **after** filtering: largest absolute changes for
+`diff`, largest folders for `top`, selected sort for `candidates`. Limited
+reports show full paths. Totals and repository warnings aren't truncated.
+Zero or no limit restores the full report. Don't add a parent's size or change
+to its children's: it already includes them.
+
+`diff` compares free space with growth under roots present in both snapshots.
+In JSON, `outside_delta` is the change in used space minus monitored growth.
+`unexplained_delta` subtracts the estimated change on sibling APFS volumes
+(`other_volumes_delta`) from that gap when available; otherwise it shows the
+whole gap. `unmonitored_volume_delta` retains its old meaning, the remainder
+when the split is available. These are differences, not proof that files
+outside the roots grew. Sharing and the timing of measurements also matter.
+The breakdown is omitted across volumes. Purgeable space and local snapshots
+are context, not additional savings.
 
 ## How flagging works
 
