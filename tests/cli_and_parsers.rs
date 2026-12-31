@@ -137,7 +137,7 @@ fn command_and_argv() -> impl Strategy<Value = (Command, Vec<String>)> {
                 if json {
                     argv.push("--json".into());
                 }
-                (Command::Diff { since, min, policy, json }, argv)
+                (Command::Diff { since, min, policy, limit: None, json }, argv)
             }),
         // checkin
         policy_strategy().prop_map(|(policy, ma_fmt)| {
@@ -168,6 +168,7 @@ fn command_and_argv() -> impl Strategy<Value = (Command, Vec<String>)> {
                 argv.extend(paths.clone());
                 (
                     Command::Size {
+                        estimate: Default::default(),
                         paths,
                         children: false,
                         unmonitored: false,
@@ -214,6 +215,7 @@ fn command_and_argv() -> impl Strategy<Value = (Command, Vec<String>)> {
                 argv.push(path.clone());
                 (
                     Command::Size {
+                        estimate: Default::default(),
                         paths: vec![path],
                         children: true,
                         unmonitored: unmon,
@@ -258,7 +260,7 @@ fn command_and_argv() -> impl Strategy<Value = (Command, Vec<String>)> {
                     }
                     argv.push(u.clone());
                 }
-                (Command::Top { under, min, depth, policy, json }, argv)
+                (Command::Top { under, min, depth, policy, limit: None, json }, argv)
             }),
         // candidates
         (
@@ -303,7 +305,7 @@ fn command_and_argv() -> impl Strategy<Value = (Command, Vec<String>)> {
                 if json {
                     argv.push("--json".into());
                 }
-                (Command::Candidates { min, kind, older_than, sort, policy, json }, argv)
+                (Command::Candidates { under: None, min, kind, older_than, sort, policy, limit: None, json }, argv)
             }),
         // status
         any::<bool>().prop_map(|json| {
@@ -684,4 +686,77 @@ fn binary_handles_closed_stdout_pipe_without_panic() {
         !stderr.contains("panicked"),
         "diskledger panicked on broken pipe: {stderr}"
     );
+}
+
+#[test]
+fn ranked_commands_use_stored_paths_without_accessing_them() {
+    let home = TempDir::new("ranked");
+    let store = Store::open_at(home.0.clone());
+    store.write_config(&Config { roots: vec![home.0.clone()], ..Config::default() }).unwrap();
+    let mut snap = Snapshot { ts: 100, ..Snapshot::default() };
+    for name in ["/not-on-disk/project", "/not-on-disk/project/build", "/not-on-disk/project/dist", "/other/target"] {
+        snap.rows.insert(name.into(), Row { bytes: 100, ..Default::default() });
+    }
+    store.save(&snap).unwrap();
+    snap.ts += 1;
+    snap.rows.get_mut("/not-on-disk/project/build").unwrap().bytes = 120;
+    snap.rows.get_mut("/other/target").unwrap().bytes = 110;
+    store.save(&snap).unwrap();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_diskledger"))
+            .env("DISKLEDGER_HOME", &home.0).args(args).arg("--json").output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    for (cmd, key) in [("diff", "changes"), ("top", "dirs"), ("candidates", "candidates")] {
+        let mut args = vec![cmd, "--no-scan", "--min=1", "--limit=1"];
+        if cmd != "diff" { args.push("/not-on-disk/project/"); }
+        let j = run(&args);
+        assert_eq!(j[key].as_array().unwrap().len(), 1);
+        assert_eq!(j[key][0]["path"], "/not-on-disk/project/build");
+        assert_eq!(j["omitted_count"], if cmd == "top" { 2 } else { 1 });
+        args[3] = "--limit=0";
+        assert_eq!(run(&args)["omitted_count"], 0);
+        for bad in ["-1", "a"] {
+            assert!(parse_args(&[cmd.into(), "--limit".into(), bad.into()]).is_err());
+        }
+    }
+    assert_eq!(run(&["candidates", "--no-scan", "--min=1", "/not-on-disk"])["total_count"], 2);
+    let empty = std::process::Command::new(env!("CARGO_BIN_EXE_diskledger"))
+        .env("DISKLEDGER_HOME", &home.0).args(["candidates", "--no-scan", ""]).output().unwrap();
+    assert!(!empty.status.success() && empty.stdout.is_empty());
+    let status = run(&["status"]);
+    assert_eq!(status["free_source"], "live");
+    assert_eq!(status["roots_source"], "snapshot");
+    assert_eq!(status["latest_ts"], 101);
+    assert_eq!(status["roots"][0]["recorded"], false);
+    assert!(status["measured_at"].as_u64().unwrap() > 101);
+    assert_eq!(store.list(), [100, 101]);
+}
+
+#[test]
+fn reject_incompatible_or_misspelled_estimate_options() {
+    for options in ["-k --reclaimable", "--sort=reclaimable --kb", "--reclaimable=false", "--sort=age"] {
+        let args: Vec<_> = format!("size {options} /example").split_whitespace().map(str::to_owned).collect();
+        assert!(parse_args(&args).is_err(), "{options}");
+    }
+}
+
+#[test]
+fn size_preserves_trailing_slashes_and_rejects_ambiguous_estimate_scopes() {
+    let home = TempDir::new("size-args");
+    fs::create_dir(home.0.join("dir")).unwrap();
+    fs::write(home.0.join("dir/blob"), vec![1u8; 16384]).unwrap();
+    std::os::unix::fs::symlink("dir", home.0.join("link")).unwrap();
+    let run = |args: &[&str]| std::process::Command::new(env!("CARGO_BIN_EXE_diskledger"))
+        .env("DISKLEDGER_HOME", &home.0).current_dir(&home.0).arg("size").args(args).output().unwrap();
+    assert!(!run(&["-k", "dir/blob/"]).status.success());
+    let link = run(&["-k", "link/"]);
+    assert!(link.status.success());
+    assert_eq!(link.stdout, b"16\tlink/\n");
+    assert!(!run(&["-c", "--reclaimable", "link/"]).status.success());
+    fs::write(home.0.join("config"), "root /any\ntypo 1\n").unwrap();
+    let failed = run(&["-c", "-u", "--reclaimable", "."]);
+    assert!(!failed.status.success() && failed.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("typo"));
 }

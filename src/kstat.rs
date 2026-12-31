@@ -221,6 +221,77 @@ const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
 const ATTR_VOL_INFO: u32 = 0x8000_0000;
 const ATTR_VOL_SPACEUSED: u32 = 0x0080_0000;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PrivateFile {
+    pub bytes: u64,
+    pub links: u32,
+}
+
+/// Read the file's link count and private allocation in the same lookup. Match
+/// the result to the inode from readdir (or lstat for an explicit file).
+pub(crate) fn private_file_at(
+    parent: std::os::fd::RawFd,
+    name: &CStr,
+    device: libc::dev_t,
+    inode: u64,
+) -> io::Result<PrivateFile> {
+    const VREG: u32 = 1; // enum vtype, sys/vnode.h
+    const COMMON: u32 =
+        ATTR_CMN_RETURNED_ATTRS | libc::ATTR_CMN_DEVID | libc::ATTR_CMN_OBJTYPE | libc::ATTR_CMN_FILEID;
+    let mut attrs = AttrList {
+        bitmapcount: ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: COMMON,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: libc::ATTR_FILE_LINKCOUNT,
+        forkattr: libc::ATTR_CMNEXT_PRIVATESIZE,
+    };
+    // getattrlist(2) packs at 4-byte alignment, with extended common
+    // attributes after the file attributes. Missing fields can shift offsets.
+    #[repr(C, packed(4))]
+    struct Reply {
+        length: u32,
+        returned: libc::attribute_set_t,
+        device: libc::dev_t,
+        kind: u32,
+        inode: u64,
+        links: u32,
+        private_size: libc::off_t,
+    }
+    let mut reply: Reply = unsafe { std::mem::zeroed() };
+    let len = std::mem::size_of::<Reply>();
+    let rc = unsafe {
+        libc::getattrlistat(
+            parent,
+            name.as_ptr(),
+            (&mut attrs as *mut AttrList).cast(),
+            (&mut reply as *mut Reply).cast(),
+            len,
+            (libc::FSOPT_NOFOLLOW | libc::FSOPT_ATTR_CMN_EXTENDED | libc::FSOPT_REPORT_FULLSIZE).into(),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mask = reply.returned;
+    if reply.length as usize != len
+        || mask.commonattr != COMMON
+        || mask.volattr != 0
+        || mask.dirattr != 0
+        || mask.fileattr != libc::ATTR_FILE_LINKCOUNT
+        || mask.forkattr != libc::ATTR_CMNEXT_PRIVATESIZE
+    {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "missing APFS file attributes"));
+    }
+    if reply.device != device || reply.kind != VREG || reply.inode != inode || reply.links == 0 {
+        return Err(io::Error::other("file changed during reclaimable estimate"));
+    }
+    let bytes = u64::try_from(reply.private_size)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative private size"))?;
+    Ok(PrivateFile { bytes, links: reply.links })
+}
+
 fn query_volume_used(mount_c: &CStr) -> Option<u64> {
     #[repr(C, packed(4))]
     struct VolUsedBuf {

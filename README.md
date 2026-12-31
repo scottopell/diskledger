@@ -39,9 +39,9 @@ diskledger diff                # what changed since the last checkin
 | `diff [--since X]` | Changes since a checkpoint, an age (`2h`, `3d`) or a timestamp | Snapshot only |
 | `checkin` | Baseline for the next plain `diff` | Snapshot only |
 | `checkpoint <name>` | Named baseline | Snapshot only |
-| `size <path>...` | Size of any path right now; `-c` sorts immediate children, `-u` focuses on unmonitored space, `-k` matches `du -sk` | No |
+| `size [--reclaimable] <path>...` | Live size with optional estimated savings; `-c` sorts immediate children, `-u` focuses on unmonitored space, `-k` matches `du -sk` | No |
 | `top [dir]` | Largest directories | Snapshot only |
-| `candidates` | Regenerable build/dep/cache directories with category, git origin (`repo`/`worktree`), and idle time (`--kind`, `--older-than`, `--sort`) | Snapshot only |
+| `candidates [dir]` | Build/dep/cache matches under a directory or across all roots, with category, git origin and estimated age (`--kind`, `--older-than`, `--sort`) | Snapshot only |
 | `status` | Free space (including APFS purgeable, sibling container volumes, local snapshots), roots, snapshots, checkpoints | No |
 | `doctor` | Verify the private APFS `fsctl` ABI against `apfs.util -S` | Temp dir only |
 | `agent install` | Run `scan` every 15 minutes through launchd | Installs a LaunchAgent |
@@ -55,14 +55,67 @@ list immediate children (including dotfiles) sorted largest-first in parallel, o
 `size -c -u ~` to skip already-monitored folders and subtract monitored subtrees
 from partial parents like `~/Library`.
 
-`diff` ends with how much of the free-space change the monitored folders
-account for and how much happened elsewhere on the volume (`outside_delta`
-in JSON, split into `unmonitored_volume_delta` vs `other_volumes_delta` for
-sibling APFS container volumes like VM swap, plus `purgeable_delta` and local
-APFS snapshot counts). A large unmonitored figure points to `size -c ~` or
-`root add <path>`.
-Add `--no-scan` to report from the latest stored snapshot without touching the
-disk, or `--max-age 5m` to reuse a recent background scan when fresh enough.
+## When space is low
+
+```bash
+diskledger status
+diskledger diff --since 2h --limit 10 --no-scan
+diskledger candidates ~/dev --limit 5 --no-scan
+diskledger top ~/dev --limit 5 --no-scan
+```
+
+`status` reads free space **now** on the first root's volume. Its directory
+sizes come from the latest snapshot. `diff`, `top` and `candidates` show
+snapshot times. Use `--no-scan` with recorded absolute paths to avoid looking
+at monitored directories, `--max-age 5m` to reuse recent data, or neither
+to take a fresh snapshot. `size` always measures live.
+
+`--limit N` ranks matches **after** filtering: largest absolute changes for
+`diff`, largest folders for `top`, selected sort for `candidates`. Limited
+reports show full paths. Totals and repository warnings aren't truncated.
+Zero or no limit restores the full report. Don't add a parent's size or change
+to its children's: it already includes them.
+
+`diff` compares free space with growth under roots measured in both snapshots.
+Roots missing a measurement are listed separately (`unmeasured_roots`), not as deletions.
+In JSON, `outside_delta` is the change in used space minus monitored growth.
+`unexplained_delta` subtracts the estimated change on sibling APFS volumes
+(`other_volumes_delta`) from that gap when available; otherwise it shows the
+whole gap. `unmonitored_volume_delta` retains its old meaning, the remainder
+when the split is available. These are differences, not proof that files
+outside the roots grew. Sharing and the timing of measurements also matter.
+When roots span volumes, no measured root is shared or a capacity reading
+is missing, `free_delta` and the volume breakdown are `null`. Snapshots don't
+store volume IDs, so a common root is assumed to stay on the same volume.
+Purgeable space and local snapshots are context, not additional savings.
+
+## Compare estimated savings
+
+```bash
+diskledger size --reclaimable project-a project-b
+diskledger size -c --reclaimable --limit 5 ~/dev      # estimate the five largest
+diskledger size -c --sort reclaimable --limit 5 ~/dev # find the five highest estimates
+```
+
+`--reclaimable` adds an **estimated reclaimable** column. Each row answers a
+separate question: how much storage might removing just this path release?
+A smaller folder can rank first if the larger one mostly shares its storage.
+
+The estimate walks file metadata, even in a flagged directory. With `-c`,
+`--min` filters by ordinary size and `-u` excludes monitored subtrees.
+By default only displayed rows get estimates. `--sort reclaimable` enables
+estimates and measures **every eligible row before `--limit`**. Neither option
+works with `-k`. Normal size queries and background scans do no extra walks.
+
+DiskLedger asks APFS for file data not shared with clones or snapshots. It
+counts a hard-linked file once if all its names are in the row, otherwise
+not at all. It skips symlinks and doesn't cross volumes. Sharing within a
+folder can make the estimate too low. Open files or concurrent writes can
+make the immediate increase in free space smaller. Don't add rows together.
+
+An incomplete estimate appears as `unknown` and sorts behind a measured zero.
+With `--json`, `estimated_reclaimable_bytes` is a number or `null`, and
+`reclaimable_status` is `estimated` or `unknown`.
 
 ## How flagging works
 

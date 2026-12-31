@@ -46,6 +46,7 @@ impl Drop for TempHome {
 
 #[derive(Debug, Clone, Default)]
 struct OpCounts {
+    estimates: u64,
     queries: u64,
     walks: u64,
     walked_entries: u64,
@@ -58,7 +59,7 @@ struct OpCounts {
 
 impl OpCounts {
     fn total(&self) -> u64 {
-        self.queries + self.flags + self.list_dirs + self.has_git + self.volume_space + self.dev_checks
+        self.estimates + self.queries + self.flags + self.list_dirs + self.has_git + self.volume_space + self.dev_checks
     }
 }
 
@@ -370,6 +371,11 @@ impl FakeFs {
 }
 
 impl System for FakeFs {
+    fn estimate(&self, _path: &Path, _excluded: &[PathBuf]) -> io::Result<u64> {
+        self.ops.lock().unwrap().estimates += 1;
+        Err(io::Error::new(io::ErrorKind::Unsupported, "missing private size"))
+    }
+
     fn query(&self, path: &Path) -> io::Result<DirStat> {
         let p = normalize_path_str(&path.to_string_lossy());
         let st = self
@@ -1114,11 +1120,12 @@ proptest! {
                         let diff = compute_diff(&base, &cur, min);
 
                         // Accounting conservation (both 2-way and 3-way APFS container breakdown).
-                        if base.single_volume && cur.single_volume {
+                        let shared = base.roots.iter().any(|r| cur.roots.contains(r) && base.rows.contains_key(r) && cur.rows.contains_key(r));
+                        if base.single_volume && cur.single_volume && shared && base.total > 0 && cur.total > 0 {
                             let out = diff.outside_delta.expect("single_volume diff must have outside_delta");
                             prop_assert_eq!(
                                 diff.monitored_delta + out,
-                                -diff.free_delta,
+                                -diff.free_delta.unwrap(),
                                 "accounting conservation violated"
                             );
                             if let (Some(unmon), Some(other)) =
@@ -1126,7 +1133,7 @@ proptest! {
                             {
                                 prop_assert_eq!(
                                     diff.monitored_delta + unmon + other,
-                                    -diff.free_delta,
+                                    -diff.free_delta.unwrap(),
                                     "3-way APFS container conservation violated"
                                 );
                                 prop_assert_eq!(unmon + other, out);
@@ -1135,17 +1142,21 @@ proptest! {
                             prop_assert_eq!(
                                 diff.outside_delta,
                                 None,
-                                "multi-volume diff must omit outside_delta"
+                                "incomparable volumes must omit outside_delta"
                             );
                             prop_assert_eq!(diff.unmonitored_volume_delta, None);
                             prop_assert_eq!(diff.other_volumes_delta, None);
                         }
 
-                        // Exact ground-truth monitored_delta over roots present in BOTH configs.
+                        // Exact monitored_delta over roots measured in both snapshots.
                         let base_roots: BTreeSet<&str> = base.roots.iter().map(|s| s.as_str()).collect();
                         let cur_roots: BTreeSet<&str> = cur.roots.iter().map(|s| s.as_str()).collect();
                         let mut expected_monitored: i64 = 0;
                         for r in base_roots.intersection(&cur_roots) {
+                            if !base.rows.contains_key(*r) || !cur.rows.contains_key(*r) {
+                                prop_assert!(diff.unmeasured_roots.iter().any(|p| p == *r));
+                                continue;
+                            }
                             let b = ground_truth_by_ts[&base.ts][*r] as i64;
                             let c = ground_truth_by_ts[&cur.ts][*r] as i64;
                             expected_monitored += c - b;
@@ -1703,11 +1714,12 @@ proptest! {
             &fs,
             Path::new("/home"),
             &roots,
-            &SizeChildrenOpts { min_bytes, limit, unmonitored_only: false },
+            &SizeChildrenOpts { min_bytes, limit, unmonitored_only: false, estimate: Default::default() },
         )
         .unwrap();
         let ops1 = fs.ops_snapshot();
         prop_assert_eq!(ops1.flags, ops0.flags, "size -c must never flag");
+        prop_assert_eq!(ops1.estimates, 0, "ordinary size must not walk for estimates");
         prop_assert!(
             all.entries.iter().all(|e| e.path != "/home/external_vol"),
             "size -c must not cross volumes"
@@ -1729,7 +1741,7 @@ proptest! {
             &fs,
             Path::new("/home"),
             &roots,
-            &SizeChildrenOpts { min_bytes: 0, limit: None, unmonitored_only: true },
+            &SizeChildrenOpts { min_bytes: 0, limit: None, unmonitored_only: true, estimate: Default::default() },
         )
         .unwrap();
         prop_assert!(unmon_all.entries.iter().all(|e| e.path != "/home/dev"));
@@ -1756,7 +1768,7 @@ proptest! {
             &fs,
             Path::new("/home"),
             &roots,
-            &SizeChildrenOpts { min_bytes, limit, unmonitored_only: true },
+            &SizeChildrenOpts { min_bytes, limit, unmonitored_only: true, estimate: Default::default() },
         )
         .unwrap();
         let post = fs.ops_snapshot();
@@ -2012,5 +2024,34 @@ proptest! {
         // Score monotonicity sanity.
         prop_assert!(reclaim_score((bazel_mb + 50) << 20, stale_days * 86400) >= reclaim_score(bazel_mb << 20, stale_days * 86400));
         prop_assert!(reclaim_score(bazel_mb << 20, (stale_days + 10) * 86400) >= reclaim_score(bazel_mb << 20, stale_days * 86400));
+    }
+}
+
+#[test]
+fn estimate_limits_and_missing_data() {
+    use diskledger::report::EstimateMode;
+    let fs = FakeFs::new(100);
+    fs.mkdir("/data", 1);
+    for (name, bytes) in [("a", 100), ("b", 120), ("c", 1)] {
+        fs.mkdir(&format!("/data/{name}"), 1);
+        fs.write_file(&format!("/data/{name}/file"), bytes);
+    }
+    for (estimate, expected) in [(EstimateMode::Show, 1), (EstimateMode::Rank, 2)] {
+        let before = fs.ops_snapshot().estimates;
+        let opts = SizeChildrenOpts { min_bytes: 10, limit: Some(1), unmonitored_only: false, estimate };
+        let report = compute_size_children(&fs, Path::new("/data"), &[], &opts).unwrap();
+        assert_eq!(fs.ops_snapshot().estimates - before, expected);
+        assert_eq!(report.errors.len() as u64, expected);
+        let mut buf = Vec::new();
+        report.render_json(&mut buf).unwrap();
+        let j = assert_json_valid(&buf, "unknown estimate");
+        let row = &j["entries"][0];
+        assert_eq!(row["reclaimable_status"], "unknown");
+        assert_eq!(row.get("estimated_reclaimable_bytes"), Some(&serde_json::Value::Null));
+        assert_eq!(j["total_bytes"], 221);
+        assert_eq!(j["omitted_count"], 2);
+        buf.clear();
+        report.render_human(&mut buf).unwrap();
+        assert!(String::from_utf8(buf).unwrap().contains("unknown"));
     }
 }

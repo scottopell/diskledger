@@ -1,5 +1,5 @@
 use crate::kstat;
-use crate::report::{self, CandidateKind, CandidateSort, CandidatesOpts};
+use crate::report::{self, CandidateKind, CandidateSort, CandidatesOpts, EstimateMode};
 use crate::scan::{self, ScanOpts, ScanReport};
 use crate::store::{self, Config, Snapshot, Store};
 use crate::sys::{RealSystem, System};
@@ -25,16 +25,19 @@ USAGE
                                     'checkin' checkpoint, else the previous snapshot.
   diskledger checkin                Mark now as the baseline for the next plain 'diff'
   diskledger checkpoint <name>      Save a named baseline
-  diskledger size [-c] [-u] <path>...
+  diskledger size [-c] [-u] [--reclaimable] <path>...
                                     Size of any path right now, like 'du -s'. Instant for
                                     flagged directories; otherwise the kernel walks it.
                                     -c, --children lists immediate children sorted largest-first
                                     (including dotfiles) and marks monitored roots.
                                     -u, --unmonitored (with -c) skips monitored folders and
                                     subtracts monitored subtrees from partial parents.
+                                    --reclaimable walks files to estimate space freed per row.
+                                    --sort reclaimable enables estimates and measures every
+                                    eligible row before --limit. Unknown estimates sort last.
                                     -k prints 'KiB<TAB>path', the same as 'du -sk'.
   diskledger top [dir]              Largest directories in the latest snapshot
-  diskledger candidates             Regenerable-looking directories (build, deps, caches)
+  diskledger candidates [dir]       Build, dependency and cache matches under dir or all roots.
                                     Filter with --kind build|deps|cache, --older-than DUR;
                                     rank with --sort size|age|score.
   diskledger status                 Free space, roots, snapshots, checkpoints
@@ -46,9 +49,9 @@ USAGE
 OPTIONS
   --json            Machine-readable output (diff, size, top, candidates, status, root, doctor)
   --min SIZE        Smallest size or change to show, e.g. 100M, 2G
-  --limit N         Maximum rows to show in 'size -c'
+  --limit N         Ranked rows in diff, top, candidates or size -c (0 = unlimited)
   --depth N         Levels to show in 'top' (default 4)
-  --no-scan         Use the latest stored snapshot; do not look at the disk
+  --no-scan         Use the latest stored snapshot; use absolute paths for scopes
   --max-age DUR     Reuse the latest snapshot if newer than DUR (e.g. 60s, 5m)
   -v, --verbose     Print each directory as it is flagged
 
@@ -85,11 +88,12 @@ pub enum Command {
     Version,
     Init { dirs: Vec<String>, force: bool },
     Scan { dry_run: bool, full: bool, verbose: bool },
-    Diff { since: Option<String>, min: u64, policy: ScanPolicy, json: bool },
+    Diff { since: Option<String>, min: u64, policy: ScanPolicy, limit: Option<usize>, json: bool },
     Checkin { policy: ScanPolicy },
     Checkpoint { name: String, policy: ScanPolicy },
     Size {
         paths: Vec<String>,
+        estimate: EstimateMode,
         children: bool,
         unmonitored: bool,
         min: u64,
@@ -97,8 +101,10 @@ pub enum Command {
         kb: bool,
         json: bool,
     },
-    Top { under: Option<String>, min: u64, depth: usize, policy: ScanPolicy, json: bool },
+    Top { under: Option<String>, min: u64, depth: usize, policy: ScanPolicy, limit: Option<usize>, json: bool },
     Candidates {
+        under: Option<String>,
+        limit: Option<usize>,
         min: u64,
         kind: Option<CandidateKind>,
         older_than: Option<u64>,
@@ -186,6 +192,12 @@ fn finish_policy(no_scan: bool, max_age: Option<u64>) -> Res<ScanPolicy> {
     }
 }
 
+fn parse_limit(val: Option<String>) -> Res<Option<usize>> {
+    let n = require_val("--limit", val)?.parse::<usize>()
+        .map_err(|_| "--limit needs a non-negative integer".to_string())?;
+    Ok((n != 0).then_some(n))
+}
+
 fn parse_max_age(val: &str) -> Res<u64> {
     parse_duration(val)
         .ok_or_else(|| format!("bad --max-age '{val}' (use e.g. 60s, 5m, 1h)"))
@@ -252,17 +264,19 @@ pub fn parse_args(raw: &[String]) -> Res<Command> {
             Ok(Command::Scan { dry_run, full, verbose })
         }
         "diff" => {
-            let t = tokenize(rest, &["--since", "--min", "--max-age"])?;
+            let t = tokenize(rest, &["--limit", "--since", "--min", "--max-age"])?;
             if t.help {
                 return Ok(Command::Help);
             }
             let mut since = None;
             let mut min = 100u64 << 20;
+            let mut limit = None;
             let mut max_age = None;
             let (mut no_scan, mut json) = (false, false);
             for (k, v) in t.opts {
                 match k.as_str() {
                     "--since" => since = Some(require_val(&k, v)?),
+                    "--limit" => limit = parse_limit(v)?,
                     "--min" => min = parse_size(&require_val(&k, v)?)?,
                     "--max-age" => max_age = Some(parse_max_age(&require_val(&k, v)?)?),
                     "--no-scan" => {
@@ -278,7 +292,7 @@ pub fn parse_args(raw: &[String]) -> Res<Command> {
             }
             reject_extra_pos("diff", &t.pos, 0)?;
             let policy = finish_policy(no_scan, max_age)?;
-            Ok(Command::Diff { since, min, policy, json })
+            Ok(Command::Diff { since, min, policy, limit, json })
         }
         "checkin" => {
             let t = tokenize(rest, &["--max-age"])?;
@@ -324,7 +338,8 @@ pub fn parse_args(raw: &[String]) -> Res<Command> {
             Ok(Command::Checkpoint { name, policy })
         }
         "size" => {
-            let t = tokenize(rest, &["--min", "--limit"])?;
+            let t = tokenize(rest, &["--min", "--limit", "--sort"])?;
+            let mut estimate = EstimateMode::Off;
             if t.help {
                 return Ok(Command::Help);
             }
@@ -333,6 +348,16 @@ pub fn parse_args(raw: &[String]) -> Res<Command> {
             let mut limit: Option<usize> = None;
             for (k, v) in t.opts {
                 match k.as_str() {
+                    "--reclaimable" => {
+                        require_no_val(&k, v)?;
+                        if estimate == EstimateMode::Off { estimate = EstimateMode::Show; }
+                    }
+                    "--sort" => {
+                        if require_val(&k, v)? != "reclaimable" {
+                            return Err("size supports --sort reclaimable".into());
+                        }
+                        estimate = EstimateMode::Rank;
+                    }
                     "-k" | "--kb" => {
                         require_no_val(&k, v)?;
                         kb = true;
@@ -350,13 +375,12 @@ pub fn parse_args(raw: &[String]) -> Res<Command> {
                         unmonitored = true;
                     }
                     "--min" => min = Some(parse_size(&require_val(&k, v)?)?),
-                    "--limit" => {
-                        let s = require_val(&k, v)?;
-                        let n: usize = s.parse().map_err(|_| "--limit needs a non-negative integer".to_string())?;
-                        limit = if n == 0 { None } else { Some(n) };
-                    }
+                    "--limit" => limit = parse_limit(v)?,
                     _ => return Err(format!("unknown option '{k}' for 'size'")),
                 }
+            }
+            if kb && estimate != EstimateMode::Off {
+                return Err("-k cannot be combined with reclaimable estimates".into());
             }
             if !children && (unmonitored || min.is_some() || limit.is_some()) {
                 return Err("--unmonitored, --min, and --limit require --children (-c)".into());
@@ -368,6 +392,7 @@ pub fn parse_args(raw: &[String]) -> Res<Command> {
                 return Err("usage: diskledger size -c [-u] [--min SIZE] [--limit N] <dir>".into());
             }
             Ok(Command::Size {
+                estimate,
                 paths: t.pos,
                 children,
                 unmonitored,
@@ -378,16 +403,18 @@ pub fn parse_args(raw: &[String]) -> Res<Command> {
             })
         }
         "top" => {
-            let t = tokenize(rest, &["--min", "--depth", "--max-age"])?;
+            let t = tokenize(rest, &["--limit", "--min", "--depth", "--max-age"])?;
             if t.help {
                 return Ok(Command::Help);
             }
             let mut min = 1u64 << 30;
             let mut depth = 4usize;
+            let mut limit = None;
             let mut max_age = None;
             let (mut no_scan, mut json) = (false, false);
             for (k, v) in t.opts {
                 match k.as_str() {
+                    "--limit" => limit = parse_limit(v)?,
                     "--min" => min = parse_size(&require_val(&k, v)?)?,
                     "--depth" => {
                         let s = require_val(&k, v)?;
@@ -407,14 +434,15 @@ pub fn parse_args(raw: &[String]) -> Res<Command> {
             }
             reject_extra_pos("top", &t.pos, 1)?;
             let policy = finish_policy(no_scan, max_age)?;
-            Ok(Command::Top { under: t.pos.into_iter().next(), min, depth, policy, json })
+            Ok(Command::Top { under: t.pos.into_iter().next(), min, depth, policy, limit, json })
         }
         "candidates" => {
-            let t = tokenize(rest, &["--min", "--max-age", "--kind", "--older-than", "--sort"])?;
+            let t = tokenize(rest, &["--limit", "--min", "--max-age", "--kind", "--older-than", "--sort"])?;
             if t.help {
                 return Ok(Command::Help);
             }
             let mut min = 500u64 << 20;
+            let mut limit = None;
             let mut max_age = None;
             let mut kind = None;
             let mut older_than = None;
@@ -422,6 +450,7 @@ pub fn parse_args(raw: &[String]) -> Res<Command> {
             let (mut no_scan, mut json) = (false, false);
             for (k, v) in t.opts {
                 match k.as_str() {
+                    "--limit" => limit = parse_limit(v)?,
                     "--min" => min = parse_size(&require_val(&k, v)?)?,
                     "--max-age" => max_age = Some(parse_max_age(&require_val(&k, v)?)?),
                     "--kind" => kind = Some(CandidateKind::parse(&require_val(&k, v)?)?),
@@ -444,9 +473,9 @@ pub fn parse_args(raw: &[String]) -> Res<Command> {
                     _ => return Err(format!("unknown option '{k}' for 'candidates'")),
                 }
             }
-            reject_extra_pos("candidates", &t.pos, 0)?;
+            reject_extra_pos("candidates", &t.pos, 1)?;
             let policy = finish_policy(no_scan, max_age)?;
-            Ok(Command::Candidates { min, kind, older_than, sort, policy, json })
+            Ok(Command::Candidates { under: t.pos.into_iter().next(), min, kind, older_than, sort, policy, limit, json })
         }
         "status" => {
             let t = tokenize(rest, &[])?;
@@ -597,20 +626,27 @@ pub fn run(raw: &[String]) -> Res<()> {
             println!("diskledger {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        Command::Size { paths, children, unmonitored, min, limit, kb, json } => {
+        Command::Size { paths, children, unmonitored, min, limit, estimate, kb, json } => {
             if children {
-                let roots = Store::open()
-                    .ok()
-                    .and_then(|st| st.config().ok())
-                    .map(|c| {
-                        c.roots
-                            .into_iter()
-                            .map(|r| normalize_path_str(&r.to_string_lossy()))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                let dir = store::canonical(&PathBuf::from(&paths[0]))?;
+                // An absent config means no exclusions. A broken config must not
+                // silently turn a request for unmonitored space into a full walk.
+                let cfg = if unmonitored {
+                    let store = Store::open()?;
+                    match store.config_path().symlink_metadata() {
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => Config::default(),
+                        _ => store.config()?,
+                    }
+                } else {
+                    Store::open().and_then(|s| s.config()).unwrap_or_default()
+                };
+                let roots: Vec<_> = cfg.roots.iter().map(|r| r.to_string_lossy().into_owned()).collect();
+                let path = std::path::Path::new(&paths[0]);
+                if estimate != EstimateMode::Off && path.components().as_path().is_symlink() {
+                    return Err("size -c cannot estimate through a symlink; specify its target directly".into());
+                }
+                let dir = store::canonical(path)?;
                 let opts = report::SizeChildrenOpts {
+                    estimate,
                     min_bytes: min,
                     limit,
                     unmonitored_only: unmonitored,
@@ -629,7 +665,7 @@ pub fn run(raw: &[String]) -> Res<()> {
                 }
                 return Ok(());
             }
-            return cmd_size(&paths, kb, json);
+            return cmd_size(&paths, estimate, kb, json);
         }
         _ => {}
     }
@@ -639,12 +675,28 @@ pub fn run(raw: &[String]) -> Res<()> {
     match cmd {
         Command::Init { dirs, force } => cmd_init(&store, &dirs, force),
         Command::Scan { dry_run, full, verbose } => cmd_scan(&sys, &store, dry_run, full, verbose),
-        Command::Diff { since, min, policy, json } => cmd_diff(&sys, &store, since.as_deref(), min, policy, json),
+        Command::Diff { since, min, policy, limit, json } => {
+            let cur = current_with(&sys, &store, policy, json)?;
+            let base = resolve_since_at(&store, since.as_deref(), cur.ts, sys.now())?;
+            report::diff(&base, &cur, min, json, limit);
+            Ok(())
+        }
         Command::Checkin { policy } => cmd_checkpoint(&sys, &store, policy, "checkin"),
         Command::Checkpoint { name, policy } => cmd_checkpoint(&sys, &store, policy, &name),
-        Command::Top { under, min, depth, policy, json } => cmd_top(&sys, &store, under.as_deref(), min, depth, policy, json),
-        Command::Candidates { min, kind, older_than, sort, policy, json } => {
-            cmd_candidates(&sys, &store, min, kind, older_than, sort, policy, json)
+        Command::Top { under, min, depth, policy, limit, json } => {
+            let cur = current_with(&sys, &store, policy, json)?;
+            let under = report_scope(under, policy, &cur, false)?;
+            report::top(&cur, min, depth, under.as_deref(), sys.now(), json, limit);
+            Ok(())
+        }
+        Command::Candidates { under, limit, min, kind, older_than, sort, policy, json } => {
+            let cur = current_with(&sys, &store, policy, json)?;
+            let under = report_scope(under, policy, &cur, true)?;
+            let ignore = store.config().map(|cfg| cfg.ignore_candidates.into_iter()
+                .map(|p| p.to_string_lossy().into_owned()).collect()).unwrap_or_default();
+            let opts = CandidatesOpts { min_bytes: min, kind, older_than_secs: older_than, sort, ignore };
+            report::candidates(&store, &cur, &opts, json, under.as_deref(), limit);
+            Ok(())
         }
         Command::Status { json } => cmd_status(&store, json),
         Command::Doctor { json } => cmd_doctor(&store, json),
@@ -806,13 +858,6 @@ pub fn resolve_since_at(store: &Store, since: Option<&str>, cur_ts: u64, now_ts:
     store.load(ts)
 }
 
-fn cmd_diff(sys: &dyn System, store: &Store, since: Option<&str>, min: u64, policy: ScanPolicy, json: bool) -> Res<()> {
-    let cur = current_with(sys, store, policy, json)?;
-    let base = resolve_since_at(store, since, cur.ts, sys.now())?;
-    report::diff(&base, &cur, min, json);
-    Ok(())
-}
-
 fn cmd_checkpoint(sys: &dyn System, store: &Store, policy: ScanPolicy, name: &str) -> Res<()> {
     let cur = current_with(sys, store, policy, false)?;
     if !store.list().contains(&cur.ts) {
@@ -823,71 +868,27 @@ fn cmd_checkpoint(sys: &dyn System, store: &Store, policy: ScanPolicy, name: &st
     Ok(())
 }
 
-fn cmd_top(
-    sys: &dyn System,
-    store: &Store,
-    under: Option<&str>,
-    min: u64,
-    depth: usize,
-    policy: ScanPolicy,
-    json: bool,
-) -> Res<()> {
-    let cur = current_with(sys, store, policy, json)?;
-    let under = match under {
-        Some(p) => {
-            let resolved = if matches!(policy, ScanPolicy::NoScan) {
-                normalize_path_str(p)
-            } else {
-                normalize_path_str(&store::canonical(&PathBuf::from(p))?.to_string_lossy())
-            };
-            Some(resolved)
+fn report_scope(
+    under: Option<String>, policy: ScanPolicy, cur: &Snapshot, allow_ancestor: bool,
+) -> Res<Option<String>> {
+    let Some(path) = under else { return Ok(None) };
+    let scope = if policy == ScanPolicy::NoScan {
+        if !std::path::Path::new(&path).is_absolute() {
+            return Err("--no-scan requires an absolute snapshot path".into());
         }
-        None => None,
+        normalize_path_str(&path)
+    } else {
+        store::canonical(&PathBuf::from(path))?.to_string_lossy().into_owned()
     };
-    if let Some(u) = &under {
-        if !cur.rows.contains_key(u) {
-            return Err(format!(
-                "{u} is not in the snapshot (outside the monitored folders, or smaller than the recording minimum). Use: diskledger size {u}"
-            ));
-        }
+    if !cur.rows.contains_key(&scope) && !(allow_ancestor && cur.subtree(&scope).next().is_some()) {
+        return Err(format!("{scope} is not in the snapshot. Use an absolute recorded path or try: diskledger size {scope}"));
     }
-    report::top(&cur, min, depth, under.as_deref(), sys.now(), json);
-    Ok(())
-}
-
-fn cmd_candidates(
-    sys: &dyn System,
-    store: &Store,
-    min: u64,
-    kind: Option<CandidateKind>,
-    older_than: Option<u64>,
-    sort: CandidateSort,
-    policy: ScanPolicy,
-    json: bool,
-) -> Res<()> {
-    let cur = current_with(sys, store, policy, json)?;
-    let ignore = store
-        .config()
-        .map(|c| {
-            c.ignore_candidates
-                .into_iter()
-                .map(|p| normalize_path_str(&p.to_string_lossy()))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let opts = CandidatesOpts {
-        min_bytes: min,
-        kind,
-        older_than_secs: older_than,
-        sort,
-        ignore,
-    };
-    report::candidates(store, &cur, &opts, json);
-    Ok(())
+    Ok(Some(scope))
 }
 
 fn cmd_status(store: &Store, json: bool) -> Res<()> {
     let cfg = store.config()?;
+    let measured_at = now();
     let vi = kstat::volume_info(&cfg.roots[0]).map_err(|e| e.to_string())?;
     let snaps = store.list();
     let latest = store.latest();
@@ -902,10 +903,11 @@ fn cmd_status(store: &Store, json: bool) -> Res<()> {
                 let k = r.to_string_lossy();
                 let row = latest.as_ref().and_then(|s| s.rows.get(k.as_ref()));
                 format!(
-                    "{{\"path\":{},\"bytes\":{},\"flagged\":{}}}",
+                    "{{\"path\":{},\"bytes\":{},\"flagged\":{},\"recorded\":{}}}",
                     json_str(&k),
                     row.map_or(0, |r| r.bytes),
-                    row.map_or(false, |r| r.flagged)
+                    row.is_some_and(|r| r.flagged),
+                    row.is_some()
                 )
             })
             .collect();
@@ -913,7 +915,7 @@ fn cmd_status(store: &Store, json: bool) -> Res<()> {
         let apfs_snaps: Vec<String> = vi.snapshots.iter().map(|s| json_str(s)).collect();
         let opt_u64 = |v: Option<u64>| v.map_or_else(|| "null".to_string(), |x| x.to_string());
         println!(
-            "{{\"free\":{},\"total\":{},\"purgeable\":{},\"volume_used\":{},\"other_volumes_used\":{},\"apfs_snapshots\":[{}],\"snapshots\":{},\"latest_ts\":{},\"flagged_dirs\":{},\"roots\":[{}],\"checkpoints\":[{}]}}",
+            "{{\"free_source\":\"live\",\"measured_at\":{measured_at},\"roots_source\":\"snapshot\",\"free\":{},\"total\":{},\"purgeable\":{},\"volume_used\":{},\"other_volumes_used\":{},\"apfs_snapshots\":[{}],\"snapshots\":{},\"latest_ts\":{},\"flagged_dirs\":{},\"roots\":[{}],\"checkpoints\":[{}]}}",
             vi.free,
             vi.total,
             opt_u64(vi.purgeable),
@@ -945,7 +947,8 @@ fn cmd_status(store: &Store, json: bool) -> Res<()> {
         format!("; {}", extra.join(", "))
     };
     println!(
-        "Free space: {} of {} ({:.0}% used{})",
+        "Live free space ({}; first root's volume): {} of {} ({:.0}% used{})",
+        fmt_ts(measured_at),
         human(vi.free),
         human(vi.total),
         100.0 * (1.0 - vi.free as f64 / vi.total.max(1) as f64),
@@ -973,7 +976,7 @@ fn cmd_status(store: &Store, json: bool) -> Res<()> {
     if let Some(l) = store.last_scan() {
         println!("Last flagging scan: {}", l.trim());
     }
-    println!("Monitored directories:");
+    println!("Monitored directories (sizes from latest snapshot):");
     for r in &cfg.roots {
         let k = r.to_string_lossy();
         match latest.as_ref().and_then(|s| s.rows.get(k.as_ref())) {
@@ -1123,41 +1126,56 @@ fn cmd_doctor(store: &Store, json: bool) -> Res<()> {
 }
 
 /// Size of arbitrary paths, straight from the kernel. Needs no config and no snapshot.
-fn cmd_size(paths: &[String], kb: bool, json: bool) -> Res<()> {
+fn cmd_size(paths: &[String], estimate: EstimateMode, kb: bool, json: bool) -> Res<()> {
     let mut items = Vec::new();
     let mut failed = false;
+    let measured_at = now();
     if !json && !kb {
-        println!("{:>9} {:>9}  PATH   (* = instant kernel record)", "SIZE", "ENTRIES");
+        println!("Live sizes as of {}", fmt_ts(measured_at));
+        println!("{:>9}{} {:>9}  PATH   (* = instant size record)", "SIZE", estimate.heading(), "ENTRIES");
     }
+    let mut rows = Vec::new();
     for p in paths {
-        let path = PathBuf::from(p);
+        let path = std::path::Path::new(p);
+        let path = if estimate == EstimateMode::Off { path } else { path.components().as_path() };
         let start = std::time::Instant::now();
-        let res: Result<(u64, u64, bool), String> = match std::fs::symlink_metadata(&path) {
+        let res: Result<(u64, u64, bool), String> = match std::fs::symlink_metadata(path) {
             Err(e) => Err(e.to_string()),
-            Ok(m) if m.is_dir() => kstat::query(&path).map(|s| (s.bytes, s.entries, s.has_record)).map_err(|e| e.to_string()),
+            Ok(m) if m.is_dir() => kstat::query(path).map(|s| (s.bytes, s.entries, s.has_record)).map_err(|e| e.to_string()),
             Ok(m) => {
                 use std::os::unix::fs::MetadataExt;
                 Ok((m.blocks() * 512, 0, false))
             }
         };
+        let reclaimable = if estimate != EstimateMode::Off && res.is_ok() {
+            RealSystem.estimate(path, &[]).map_err(|e| {
+                eprintln!("diskledger: {p}: reclaimable estimate unavailable: {e}");
+            }).ok()
+        } else { None };
         let ms = start.elapsed().as_secs_f64() * 1000.0;
+        rows.push((p, res, reclaimable, ms));
+    }
+    if estimate == EstimateMode::Rank {
+        rows.sort_by_key(|(p, _, bytes, _)| (std::cmp::Reverse(*bytes), *p));
+    }
+    for (p, res, reclaimable, ms) in rows {
         match res {
             Ok((bytes, entries, instant)) => {
                 if json {
                     items.push(format!(
-                        "{{\"path\":{},\"bytes\":{},\"entries\":{},\"instant\":{},\"ms\":{:.1}}}",
-                        json_str(p), bytes, entries, instant, ms
+                        "{{\"source\":\"live\",\"measured_at\":{measured_at},\"path\":{},\"bytes\":{},\"entries\":{},\"instant\":{},\"ms\":{:.1}{}}}",
+                        json_str(p), bytes, entries, instant, ms, estimate.json_fields(reclaimable)
                     ));
                 } else if kb {
                     println!("{}\t{}", bytes.div_ceil(1024), p);
                 } else {
-                    println!("{:>9} {:>9}  {}{}", human(bytes), entries, p, if instant { " *" } else { "" });
+                    println!("{:>9}{} {:>9}  {}{}", human(bytes), estimate.column(reclaimable), entries, p, if instant { " *" } else { "" });
                 }
             }
             Err(e) => {
                 failed = true;
                 if json {
-                    items.push(format!("{{\"path\":{},\"error\":{}}}", json_str(p), json_str(&e)));
+                    items.push(format!("{{\"path\":{},\"error\":{}{}}}", json_str(p), json_str(&e), estimate.json_fields(None)));
                 } else {
                     eprintln!("diskledger: {p}: {e}");
                 }
@@ -1166,6 +1184,8 @@ fn cmd_size(paths: &[String], kb: bool, json: bool) -> Res<()> {
     }
     if json {
         println!("[{}]", items.join(","));
+    } else if estimate != EstimateMode::Off {
+        println!("{}", report::ESTIMATE_NOTE);
     }
     if failed {
         Err("some paths could not be measured".into())
